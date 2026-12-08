@@ -68,6 +68,31 @@ named `Column<position>`). A statement returning no result set gives no column a
 local date and time, and interpreting it (in UTC, or in the time zone of the database) is the
 caller's job. A value the provider fails to convert gives `null` instead of failing the query.
 
+## Schema
+
+The tables of the database, their columns and their primary key come from the OLE DB schema
+rowsets (TABLES, COLUMNS, PRIMARY_KEYS), the same way whatever the provider — as long as it supports
+them, which relational providers do (a provider that doesn't fails with its own message):
+
+```ts
+const tables = await connection.tables({ catalog: connection.info.database, timeout: 30_000 });
+// [{ catalog: 'oibus', schema: 'dbo', name: 'logs', type: 'TABLE' }, ...] - see below for the types listed
+const columns = await connection.columns({ catalog: 'oibus', schema: 'dbo', name: 'logs' });
+// [{ name: 'timestamp', ordinal: 1, type: 'DBTimeStamp', typeCode: 135, nullable: false }, ...]
+const primaryKey = await connection.primaryKeys({ catalog: 'oibus', schema: 'dbo', name: 'logs' });
+// ['timestamp']
+```
+
+`tables()` lists the tables a query can read (`DEFAULT_TABLE_TYPES`): tables, views, synonyms,
+aliases and linked tables (`LINK` and `PASS-THROUGH` with Access), but no system table or view and no
+temporary table — pass `types` to list others.
+
+A column `type` is the name `System.Data.OleDb.OleDbType` gives its OLE DB type (plus `DBTime2` and
+`DBTimeStampOffset`, from SQL Server), or its code when unknown. To write SQL with these names,
+`connection.info` tells how the provider quotes identifiers (`quotePrefix`/`quoteSuffix`: `"` and
+`"`, `[` and `]`...) and separates a schema or a catalog from a table name (`schemaSeparator`,
+`catalogSeparator`) — empty when the provider doesn't report them.
+
 ## Timeouts
 
 - `connectionTimeout` (ms): enforced by the helper itself, since `OleDbConnection.ConnectionTimeout`
@@ -77,6 +102,10 @@ caller's job. A value the provider fails to convert gives `null` instead of fail
   up, for the providers supporting it), and as a cancellation of the command (`OleDbCommand.Cancel()`)
   after `timeout` ms, also checked between rows while a large result set is read. The query then
   rejects with `Query timed out after <timeout> ms`.
+- `timeout` (ms) of `tables()`, `columns()` and `primaryKeys()`: a provider cannot be cancelled while
+  it reads a schema rowset, so on expiry the request rejects with `Schema request timed out after
+  <timeout> ms` and the connection is dropped (disposed once the provider gives up): disconnect it and
+  open a new one.
 
 Not set (or 0): no timeout.
 
@@ -136,23 +165,27 @@ folder to its `pkg.assets`:
 ## Protocol
 
 Newline-delimited JSON on stdin/stdout, requests/responses correlated by `requestId`. `ok` only ever
-appears on `connect`/`disconnect`; `query` responses carry no `ok` at all — `error`'s presence is the
-only failure signal. Rows are sent as arrays in column order (the TypeScript side builds the
-records). Timeouts are in milliseconds and optional.
+appears on `connect`/`disconnect`; `query` and `schema` responses carry no `ok` at all — `error`'s
+presence is the only failure signal. Rows are sent as arrays in column order (the TypeScript side
+builds the records). Timeouts are in milliseconds and optional. `schema` reads the `tables`,
+`columns` or `primaryKeys` rowset with its OLE DB restrictions (catalog, schema, table... — `null`
+for none) and returns it as a query result, with the rowset's own column names.
 
 ```jsonc
 {"requestId":"1","command":"connect","id":"<connection-uuid>","connectionString":"Provider=MSOLEDBSQL;Data Source=localhost;Integrated Security=SSPI","connectionTimeout":15000}
 {"requestId":"2","command":"query","id":"<connection-uuid>","sql":"SELECT timestamp, value FROM logs","timeout":30000}
-{"requestId":"3","command":"disconnect","id":"<connection-uuid>"}
+{"requestId":"3","command":"schema","id":"<connection-uuid>","rowset":"columns","restrictions":["master","dbo","logs",null],"timeout":30000}
+{"requestId":"4","command":"disconnect","id":"<connection-uuid>"}
 ```
 
 Responses:
 
 ```jsonc
-{"requestId":"1","ok":true,"info":{"provider":"MSOLEDBSQL","dataSource":"localhost","database":"master","serverVersion":"16.00.1000"}}
+{"requestId":"1","ok":true,"info":{"provider":"MSOLEDBSQL","dataSource":"localhost","database":"master","serverVersion":"16.00.1000","quotePrefix":"\"","quoteSuffix":"\"","schemaSeparator":".","catalogSeparator":"."}}
 {"requestId":"2","columns":[{"name":"timestamp","type":"datetime","dataTypeName":"DBTYPE_DBTIMESTAMP"},{"name":"value","type":"number","dataTypeName":"DBTYPE_R8"}],"rows":[["2026-01-01T10:00:00.000",12.5]]}
-{"requestId":"3","ok":true}
-{"requestId":"4","error":"Query timed out after 30000 ms"}
+{"requestId":"3","columns":[{"name":"TABLE_CATALOG","type":"string","dataTypeName":"String"},{"name":"COLUMN_NAME","type":"string","dataTypeName":"String"},{"name":"DATA_TYPE","type":"number","dataTypeName":"UInt16"}],"rows":[["master","timestamp",135]]}
+{"requestId":"4","ok":true}
+{"requestId":"5","error":"Query timed out after 30000 ms"}
 ```
 
 ## Development

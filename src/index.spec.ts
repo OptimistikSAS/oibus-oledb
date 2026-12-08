@@ -11,6 +11,7 @@ import {
   OleDbConnection,
   __resetSharedBridgeForTesting,
   extractFromPkgSnapshotIfNeeded,
+  oleDbTypeName,
   resolveOleDbBinaryPath,
   toRecords
 } from './index';
@@ -237,6 +238,19 @@ describe('toRecords', () => {
   });
 });
 
+describe('oleDbTypeName', () => {
+  it('names the OLE DB types as System.Data.OleDb does, and the SQL Server date/time ones', () => {
+    assert.deepStrictEqual(
+      [3, 7, 130, 135, 145, 146].map(oleDbTypeName),
+      ['Integer', 'Date', 'WChar', 'DBTimeStamp', 'DBTime2', 'DBTimeStampOffset']
+    );
+  });
+
+  it('gives the code of an unknown type', () => {
+    assert.strictEqual(oleDbTypeName(999), '999');
+  });
+});
+
 describe('OleDbBridge', () => {
   let lastChild: FakeChildProcess;
   let spawnMock: ReturnType<typeof createSpawnMock>;
@@ -353,7 +367,16 @@ describe('OleDbBridge', () => {
 describe('OleDbConnection', () => {
   let lastChild: FakeChildProcess;
   let spawnMock: ReturnType<typeof mock.fn>;
-  const info = { provider: 'MSOLEDBSQL', dataSource: 'localhost', database: 'oibus', serverVersion: '16.00.1000' };
+  const info = {
+    provider: 'MSOLEDBSQL',
+    dataSource: 'localhost',
+    database: 'oibus',
+    serverVersion: '16.00.1000',
+    quotePrefix: '"',
+    quoteSuffix: '"',
+    schemaSeparator: '.',
+    catalogSeparator: '.'
+  };
   const connectionString = 'Provider=MSOLEDBSQL;Data Source=localhost;Initial Catalog=oibus;Integrated Security=SSPI';
 
   const connect = async (options?: { connectionTimeout?: number }) => {
@@ -458,6 +481,126 @@ describe('OleDbConnection', () => {
     const connection = await connect();
     await disconnect(connection);
     await assert.rejects(connection.query('SELECT 1'), { message: 'Connection is closed' });
+  });
+
+  describe('schema', () => {
+    const textColumn = (name: string) => ({ name, type: 'string', dataTypeName: 'String' });
+    const numberColumn = (name: string) => ({ name, type: 'number', dataTypeName: 'Int64' });
+
+    it('tables() reads the tables rowset and keeps the ones a query can read, ordered', async () => {
+      const connection = await connect();
+      const tablesPromise = connection.tables({ timeout: 5000 });
+      const request = lastChild.lastRequest();
+      assert.deepStrictEqual(
+        { command: request.command, id: request.id, rowset: request.rowset, restrictions: request.restrictions, timeout: request.timeout },
+        { command: 'schema', id: lastChild.request(0).id, rowset: 'tables', restrictions: [null, null, null, null], timeout: 5000 }
+      );
+      lastChild.respond({
+        requestId: request.requestId,
+        columns: ['TABLE_CATALOG', 'TABLE_SCHEMA', 'TABLE_NAME', 'TABLE_TYPE', 'DESCRIPTION'].map(textColumn),
+        rows: [
+          ['oibus', 'dbo', 'measures', 'TABLE', null],
+          ['oibus', 'sys', 'objects', 'SYSTEM TABLE', null],
+          ['oibus', 'INFORMATION_SCHEMA', 'TABLES', 'SYSTEM VIEW', null],
+          ['oibus', 'dbo', 'last_values', 'VIEW', null],
+          ['oibus', 'dbo', '#scratch', 'LOCAL TEMPORARY', null],
+          ['oibus', 'hist', 'archive', 'SYNONYM', null],
+          [null, null, 'remote', 'LINK', null],
+          [null, null, 'logs', 'TABLE', null]
+        ]
+      });
+      assert.deepStrictEqual(await tablesPromise, [
+        { catalog: '', schema: '', name: 'logs', type: 'TABLE' },
+        { catalog: '', schema: '', name: 'remote', type: 'LINK' },
+        { catalog: 'oibus', schema: 'dbo', name: 'last_values', type: 'VIEW' },
+        { catalog: 'oibus', schema: 'dbo', name: 'measures', type: 'TABLE' },
+        { catalog: 'oibus', schema: 'hist', name: 'archive', type: 'SYNONYM' }
+      ]);
+    });
+
+    it('tables() restricts the catalog and the schema and keeps the types asked for', async () => {
+      const connection = await connect();
+      const tablesPromise = connection.tables({ catalog: 'oibus', schema: 'sys', types: ['SYSTEM TABLE'] });
+      const request = lastChild.lastRequest();
+      assert.deepStrictEqual(request.restrictions, ['oibus', 'sys', null, null]);
+      assert.strictEqual(request.timeout, undefined);
+      lastChild.respond({
+        requestId: request.requestId,
+        columns: ['TABLE_CATALOG', 'TABLE_SCHEMA', 'TABLE_NAME', 'TABLE_TYPE'].map(textColumn),
+        rows: [
+          ['oibus', 'sys', 'objects', 'SYSTEM TABLE'],
+          ['oibus', 'sys', 'all_columns', 'VIEW']
+        ]
+      });
+      assert.deepStrictEqual(await tablesPromise, [{ catalog: 'oibus', schema: 'sys', name: 'objects', type: 'SYSTEM TABLE' }]);
+    });
+
+    it('columns() reads the columns rowset of a table, in their order in the table', async () => {
+      const connection = await connect();
+      const columnsPromise = connection.columns({ catalog: '', schema: 'dbo', name: 'measures' }, { timeout: 5000 });
+      const request = lastChild.lastRequest();
+      assert.deepStrictEqual(
+        { rowset: request.rowset, restrictions: request.restrictions, timeout: request.timeout },
+        { rowset: 'columns', restrictions: [null, 'dbo', 'measures', null], timeout: 5000 }
+      );
+      lastChild.respond({
+        requestId: request.requestId,
+        columns: [
+          textColumn('COLUMN_NAME'),
+          numberColumn('ORDINAL_POSITION'),
+          numberColumn('DATA_TYPE'),
+          { name: 'IS_NULLABLE', type: 'boolean', dataTypeName: 'Boolean' }
+        ],
+        rows: [
+          ['value', 3, 5, true],
+          ['id', 1, 3, false],
+          ['timestamp', 2, 135, false],
+          ['payload', 4, 999, true]
+        ]
+      });
+      assert.deepStrictEqual(await columnsPromise, [
+        { name: 'id', ordinal: 1, type: 'Integer', typeCode: 3, nullable: false },
+        { name: 'timestamp', ordinal: 2, type: 'DBTimeStamp', typeCode: 135, nullable: false },
+        { name: 'value', ordinal: 3, type: 'Double', typeCode: 5, nullable: true },
+        { name: 'payload', ordinal: 4, type: '999', typeCode: 999, nullable: true }
+      ]);
+    });
+
+    it('primaryKeys() reads the primary keys rowset of a table, in their order in the key', async () => {
+      const connection = await connect();
+      const keysPromise = connection.primaryKeys({ name: 'measures' });
+      const request = lastChild.lastRequest();
+      assert.deepStrictEqual(
+        { rowset: request.rowset, restrictions: request.restrictions },
+        { rowset: 'primaryKeys', restrictions: [null, null, 'measures'] }
+      );
+      lastChild.respond({
+        requestId: request.requestId,
+        columns: [textColumn('COLUMN_NAME'), numberColumn('ORDINAL')],
+        rows: [
+          ['timestamp', 2],
+          ['id', 1]
+        ]
+      });
+      assert.deepStrictEqual(await keysPromise, ['id', 'timestamp']);
+    });
+
+    it('rejects when the helper reports a failure, or gives nothing for no rowset', async () => {
+      const connection = await connect();
+      const failing = connection.tables();
+      lastChild.respond({ requestId: lastChild.lastRequest().requestId, error: 'The provider does not support schema rowsets' });
+      await assert.rejects(failing, { message: 'The provider does not support schema rowsets' });
+
+      const empty = connection.primaryKeys({ name: 'measures' });
+      lastChild.respond({ requestId: lastChild.lastRequest().requestId });
+      assert.deepStrictEqual(await empty, []);
+    });
+
+    it('rejects once the connection is closed', async () => {
+      const connection = await connect();
+      await disconnect(connection);
+      await assert.rejects(connection.tables(), { message: 'Connection is closed' });
+    });
   });
 
   it('shares one process across two concurrent connections and answers both independently', async () => {
