@@ -11,12 +11,124 @@ const EXTRACT_DIR_ENV = 'OIBUS_OLEDB_EXTRACT_DIR';
 // Kept in the error raised when the helper exits unexpectedly (the .NET runtime reports crashes there)
 const MAX_STDERR_LENGTH = 4096;
 
-/** Information on an open connection, from the OLE DB provider. `serverVersion` is empty when the provider does not report one. */
+/**
+ * Information on an open connection, from the OLE DB provider, with how it writes identifiers in SQL. The fields a
+ * provider does not report are empty: `serverVersion`, and the literals.
+ */
 export interface OleDbConnectionInfo {
   provider: string;
   dataSource: string;
   database: string;
   serverVersion: string;
+  /** The characters quoting an identifier, before and after it: `"` and `"`, `[` and `]`... */
+  quotePrefix: string;
+  quoteSuffix: string;
+  /** The separator of a schema name from a table name: `.` usually */
+  schemaSeparator: string;
+  /** The separator of a catalog (database) name from a schema or table name */
+  catalogSeparator: string;
+}
+
+/** A table or a view of the database, as the TABLES schema rowset lists it. `catalog` and `schema` are empty when the provider has none. */
+export interface OleDbTable {
+  catalog: string;
+  schema: string;
+  name: string;
+  /** `TABLE`, `VIEW`, `SYSTEM TABLE`... */
+  type: string;
+}
+
+/** A table to read the columns or the primary key of: its name, and its catalog and schema when the provider has them. */
+export interface OleDbTableReference {
+  catalog?: string;
+  schema?: string;
+  name: string;
+}
+
+/** A column of a table, as the COLUMNS schema rowset lists it. */
+export interface OleDbTableColumn {
+  name: string;
+  /** Position of the column in the table, from 1 */
+  ordinal: number;
+  /** The name of its OLE DB type, as `System.Data.OleDb.OleDbType` names it (`Integer`, `WChar`, `DBTimeStamp`...), or its code when unknown */
+  type: string;
+  /** The code of its OLE DB type (`DBTYPE_*`) */
+  typeCode: number;
+  nullable: boolean;
+}
+
+export interface OleDbSchemaOptions {
+  /**
+   * Time to read the schema rowset, in ms. Not set or 0: no timeout. A provider cannot be cancelled while it reads one:
+   * a connection whose schema request timed out is unusable - disconnect it and open a new one.
+   */
+  timeout?: number;
+}
+
+export interface OleDbTablesOptions extends OleDbSchemaOptions {
+  /** The catalog (database) to list the tables of - all the catalogs the provider lists when not set */
+  catalog?: string;
+  /** The schema to list the tables of - all of them when not set */
+  schema?: string;
+  /** The table types to list (`TABLE_TYPE`): the ones a query can read when not set, see `DEFAULT_TABLE_TYPES` */
+  types?: Array<string>;
+}
+
+/**
+ * The table types `tables()` lists by default: the tables and views of the database, and the names standing for one -
+ * synonyms (Oracle), aliases, and linked tables (Access: `LINK`, `PASS-THROUGH`). The system tables and views, and the
+ * temporary tables, are left out.
+ */
+export const DEFAULT_TABLE_TYPES = ['TABLE', 'VIEW', 'SYNONYM', 'ALIAS', 'LINK', 'PASS-THROUGH'];
+
+type OleDbSchemaRowset = 'tables' | 'columns' | 'primaryKeys';
+
+/**
+ * The names of the OLE DB types (`DBTYPE_*` codes of oledb.h), as `System.Data.OleDb.OleDbType` names them - plus the
+ * date/time types SQL Server providers add (`DBTYPE_DBTIME2`, `DBTYPE_DBTIMESTAMPOFFSET`...).
+ */
+const OLE_DB_TYPE_NAMES: Record<number, string> = {
+  0: 'Empty',
+  2: 'SmallInt',
+  3: 'Integer',
+  4: 'Single',
+  5: 'Double',
+  6: 'Currency',
+  7: 'Date',
+  8: 'BSTR',
+  9: 'IDispatch',
+  10: 'Error',
+  11: 'Boolean',
+  12: 'Variant',
+  13: 'IUnknown',
+  14: 'Decimal',
+  16: 'TinyInt',
+  17: 'UnsignedTinyInt',
+  18: 'UnsignedSmallInt',
+  19: 'UnsignedInt',
+  20: 'BigInt',
+  21: 'UnsignedBigInt',
+  64: 'Filetime',
+  72: 'Guid',
+  128: 'Binary',
+  129: 'Char',
+  130: 'WChar',
+  131: 'Numeric',
+  132: 'Udt',
+  133: 'DBDate',
+  134: 'DBTime',
+  135: 'DBTimeStamp',
+  138: 'PropVariant',
+  139: 'VarNumeric',
+  141: 'Xml',
+  144: 'SqlVariant',
+  145: 'DBTime2',
+  146: 'DBTimeStampOffset'
+};
+
+/** The name of an OLE DB type code (see `OleDbTableColumn.type`). Exported for this package's own tests — not part of the public API. */
+export function oleDbTypeName(typeCode: number): string {
+  return OLE_DB_TYPE_NAMES[typeCode] ?? String(typeCode);
 }
 
 /**
@@ -58,8 +170,8 @@ export interface OleDbQueryOptions {
 }
 
 /**
- * `ok` only ever appears on `connect`/`disconnect` responses. `query` responses carry no `ok` at all — `error`'s presence
- * is the only failure signal.
+ * `ok` only ever appears on `connect`/`disconnect` responses. `query` and `schema` responses carry no `ok` at all —
+ * `error`'s presence is the only failure signal.
  */
 interface OleDbResponse {
   requestId?: string;
@@ -310,6 +422,16 @@ export function toRecords(columns: Array<OleDbColumn>, rows: Array<Array<OleDbVa
   });
 }
 
+/** A text value of a schema rowset, empty when null */
+function asString(value: OleDbValue | undefined): string {
+  return value === null || value === undefined ? '' : String(value);
+}
+
+/** Orders names the same way on every machine, whatever its locale */
+function compare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * One logical OLE DB connection. Any number of `OleDbConnection`s — against the same or different providers and
  * databases — share a single OIBusOleDbWindows child process, spawned lazily on the first `connect()` and stopped once
@@ -362,6 +484,66 @@ export class OleDbConnection {
     }
     const columns = response.columns ?? [];
     return { columns, records: toRecords(columns, response.rows ?? []) };
+  }
+
+  /**
+   * The tables of the database (the TABLES schema rowset), ordered by catalog, schema and name: the ones a query can read
+   * (see `DEFAULT_TABLE_TYPES`) unless `types` says otherwise. Rejects with the provider's message when it does not
+   * support schema rowsets.
+   */
+  async tables(options: OleDbTablesOptions = {}): Promise<Array<OleDbTable>> {
+    const types = options.types ?? DEFAULT_TABLE_TYPES;
+    const records = await this.schema('tables', [options.catalog || null, options.schema || null, null, null], options);
+    return records
+      .map(record => ({
+        catalog: asString(record.TABLE_CATALOG),
+        schema: asString(record.TABLE_SCHEMA),
+        name: asString(record.TABLE_NAME),
+        type: asString(record.TABLE_TYPE)
+      }))
+      .filter(table => types.includes(table.type))
+      .sort((a, b) => compare(a.catalog, b.catalog) || compare(a.schema, b.schema) || compare(a.name, b.name));
+  }
+
+  /** The columns of a table (the COLUMNS schema rowset), in their order in the table. */
+  async columns(table: OleDbTableReference, options: OleDbSchemaOptions = {}): Promise<Array<OleDbTableColumn>> {
+    const records = await this.schema('columns', [table.catalog || null, table.schema || null, table.name, null], options);
+    return records
+      .map(record => {
+        const typeCode = Number(record.DATA_TYPE);
+        return {
+          name: asString(record.COLUMN_NAME),
+          ordinal: Number(record.ORDINAL_POSITION),
+          type: oleDbTypeName(typeCode),
+          typeCode,
+          nullable: record.IS_NULLABLE === true
+        };
+      })
+      .sort((a, b) => a.ordinal - b.ordinal);
+  }
+
+  /**
+   * The columns of the primary key of a table (the PRIMARY_KEYS schema rowset), in their order in the key - none when it
+   * has no primary key. Not every provider supports this rowset: it then rejects with the provider's message.
+   */
+  async primaryKeys(table: OleDbTableReference, options: OleDbSchemaOptions = {}): Promise<Array<string>> {
+    const records = await this.schema('primaryKeys', [table.catalog || null, table.schema || null, table.name], options);
+    return records.sort((a, b) => Number(a.ORDINAL) - Number(b.ORDINAL)).map(record => asString(record.COLUMN_NAME));
+  }
+
+  private async schema(
+    rowset: OleDbSchemaRowset,
+    restrictions: Array<string | null>,
+    options: OleDbSchemaOptions
+  ): Promise<Array<OleDbRecord>> {
+    if (this.closed) {
+      throw new Error('Connection is closed');
+    }
+    const response = await this.bridge.send({ command: 'schema', id: this.id, rowset, restrictions, timeout: options.timeout });
+    if (response.error) {
+      throw new Error(response.error);
+    }
+    return toRecords(response.columns ?? [], response.rows ?? []);
   }
 
   async disconnect(): Promise<void> {

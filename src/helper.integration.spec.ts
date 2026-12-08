@@ -28,6 +28,15 @@ describe('OIBusOleDbWindows helper', { skip }, () => {
     try {
       assert.match(connection.info.provider, /MSOLEDBSQL/i);
       assert.ok(connection.info.serverVersion.length > 0);
+      assert.deepStrictEqual(
+        {
+          quotePrefix: connection.info.quotePrefix,
+          quoteSuffix: connection.info.quoteSuffix,
+          schemaSeparator: connection.info.schemaSeparator,
+          catalogSeparator: connection.info.catalogSeparator
+        },
+        { quotePrefix: '"', quoteSuffix: '"', schemaSeparator: '.', catalogSeparator: '.' }
+      );
     } finally {
       await connection.disconnect();
     }
@@ -108,6 +117,52 @@ describe('OIBusOleDbWindows helper', { skip }, () => {
       await assert.rejects(connection.query("WAITFOR DELAY '00:00:10'", { timeout: 1000 }), { message: 'Query timed out after 1000 ms' });
       assert.ok(Date.now() - start < 8000, 'the query was cancelled');
     } finally {
+      await connection.disconnect();
+    }
+  });
+
+  it('lists the tables, the columns and the primary key of a table', async () => {
+    const connection = await OleDbConnection.connect(connectionString!, { connectionTimeout: CONNECTION_TIMEOUT });
+    const name = `oibus_schema_${Date.now()}`;
+    await connection.query(
+      `CREATE TABLE dbo.${name} (id int NOT NULL, ts datetime2(3) NOT NULL, value float NULL, CONSTRAINT PK_${name} PRIMARY KEY (ts, id))`
+    );
+    try {
+      const tables = await connection.tables({ catalog: connection.info.database, schema: 'dbo', timeout: 30_000 });
+      assert.deepStrictEqual(
+        tables.find(table => table.name === name),
+        { catalog: connection.info.database, schema: 'dbo', name, type: 'TABLE' }
+      );
+
+      const table = { catalog: connection.info.database, schema: 'dbo', name };
+      assert.deepStrictEqual(await connection.columns(table), [
+        { name: 'id', ordinal: 1, type: 'Integer', typeCode: 3, nullable: false },
+        { name: 'ts', ordinal: 2, type: 'DBTimeStamp', typeCode: 135, nullable: false },
+        { name: 'value', ordinal: 3, type: 'Double', typeCode: 5, nullable: true }
+      ]);
+      assert.deepStrictEqual(await connection.primaryKeys(table), ['ts', 'id']);
+    } finally {
+      await connection.query(`DROP TABLE dbo.${name}`);
+      await connection.disconnect();
+    }
+  });
+
+  it('drops a connection whose schema request runs longer than its timeout', async () => {
+    // A table created in a transaction not committed yet locks its metadata: reading its columns waits for the transaction
+    const locking = await OleDbConnection.connect(connectionString!, { connectionTimeout: CONNECTION_TIMEOUT });
+    const connection = await OleDbConnection.connect(connectionString!, { connectionTimeout: CONNECTION_TIMEOUT });
+    const name = `oibus_schema_lock_${Date.now()}`;
+    await locking.query(`BEGIN TRANSACTION; CREATE TABLE dbo.${name} (id int)`);
+    try {
+      const start = Date.now();
+      await assert.rejects(connection.columns({ schema: 'dbo', name }, { timeout: 1000 }), {
+        message: 'Schema request timed out after 1000 ms'
+      });
+      assert.ok(Date.now() - start < 8000, 'the request did not wait for the lock');
+      await assert.rejects(connection.query('SELECT 1'), { message: 'Not connected' });
+    } finally {
+      await locking.query('ROLLBACK');
+      await locking.disconnect();
       await connection.disconnect();
     }
   });

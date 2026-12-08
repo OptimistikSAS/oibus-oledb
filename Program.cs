@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Data;
 using System.Data.OleDb;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -19,6 +20,8 @@ using System.Text.Json.Nodes;
 const long MaxSafeInteger = 9_007_199_254_740_991; // Number.MAX_SAFE_INTEGER on the JavaScript side
 
 var connections = new ConcurrentDictionary<string, OleDbConnection>();
+// The literals of each open connection, read along with its opening (see OpenConnection)
+var literalsByConnection = new ConditionalWeakTable<OleDbConnection, Dictionary<string, string>>();
 var lastOperationByConnection = new ConcurrentDictionary<string, Task>();
 var stdoutLock = new object();
 var utf8 = new UTF8Encoding(false);
@@ -79,6 +82,7 @@ void ProcessRequest(JsonObject request, string? requestId)
         {
             "connect" => HandleConnect(id, request),
             "query" => HandleQuery(id, request),
+            "schema" => HandleSchema(id, request),
             "disconnect" => HandleDisconnect(id),
             _ => new JsonObject { ["error"] = $"Unknown command '{command}'" }
         };
@@ -138,11 +142,17 @@ JsonObject HandleConnect(string id, JsonObject request)
 
 // OleDbConnection.ConnectionTimeout is read-only and provider-specific (a `Connect Timeout` keyword
 // that not every provider honours), so the timeout is enforced here: on expiry the caller gets an
-// error right away, and the connection is disposed whenever the provider gives up on its own.
+// error right away, and the connection is disposed whenever the provider gives up on its own. The
+// literals of the provider are read within the same timeout, a provider being free to fetch them
+// from the server.
 OleDbConnection OpenConnection(string connectionString, int timeoutMs)
 {
     var connection = new OleDbConnection(connectionString);
-    var open = Task.Run(connection.Open);
+    var open = Task.Run(() =>
+    {
+        connection.Open();
+        literalsByConnection.AddOrUpdate(connection, ReadLiterals(connection));
+    });
     try
     {
         if (timeoutMs > 0 && !open.Wait(timeoutMs))
@@ -161,8 +171,10 @@ OleDbConnection OpenConnection(string connectionString, int timeoutMs)
     }
 }
 
-// Provider, data source, database and server version of an open connection, for a connection test.
-// The server version is not available from every provider.
+// Provider, data source, database and server version of an open connection, for a connection test,
+// and how the provider writes identifiers in SQL: their quote characters, and the separators of a
+// schema or catalog name from a table name. The server version and the literals are not available
+// from every provider: they are then empty.
 JsonObject Connected(OleDbConnection connection)
 {
     string serverVersion;
@@ -174,6 +186,10 @@ JsonObject Connected(OleDbConnection connection)
     {
         serverVersion = "";
     }
+    if (!literalsByConnection.TryGetValue(connection, out var literals))
+    {
+        literals = new Dictionary<string, string>();
+    }
     return new JsonObject
     {
         ["ok"] = true,
@@ -182,9 +198,108 @@ JsonObject Connected(OleDbConnection connection)
             ["provider"] = connection.Provider,
             ["dataSource"] = connection.DataSource,
             ["database"] = connection.Database,
-            ["serverVersion"] = serverVersion
+            ["serverVersion"] = serverVersion,
+            ["quotePrefix"] = literals.GetValueOrDefault("Quote_Prefix", ""),
+            ["quoteSuffix"] = literals.GetValueOrDefault("Quote_Suffix", ""),
+            ["schemaSeparator"] = literals.GetValueOrDefault("Schema_Separator", ""),
+            ["catalogSeparator"] = literals.GetValueOrDefault("Catalog_Separator", "")
         }
     };
+}
+
+// The literals the provider reports (IDBInfo), by name: Quote_Prefix, Schema_Separator...
+static Dictionary<string, string> ReadLiterals(OleDbConnection connection)
+{
+    var literals = new Dictionary<string, string>();
+    try
+    {
+        foreach (DataRow row in connection.GetOleDbSchemaTable(OleDbSchemaGuid.DbInfoLiterals, null)!.Rows)
+        {
+            if (row["LiteralName"] is string name && row["LiteralValue"] is string value)
+            {
+                literals[name] = value;
+            }
+        }
+    }
+    catch (Exception)
+    {
+        // Not every provider reports its literals
+    }
+    return literals;
+}
+
+// Reads a schema rowset (the tables, the columns or the primary keys of the database), filtered by
+// its restrictions (catalog, schema, table... - null for none), and returns it as a query result:
+// its columns and its rows. A provider that does not support the rowset fails with its own message.
+//
+// The provider cannot be cancelled while it reads a schema rowset: on timeout, the connection is
+// dropped (its next commands fail with "Not connected") and disposed once the provider gives up.
+JsonObject HandleSchema(string id, JsonObject request)
+{
+    if (!connections.TryGetValue(id, out var connection))
+    {
+        return new JsonObject { ["error"] = "Not connected" };
+    }
+    var rowset = request["rowset"]?.GetValue<string>();
+    Guid schema;
+    switch (rowset)
+    {
+        case "tables":
+            schema = OleDbSchemaGuid.Tables;
+            break;
+        case "columns":
+            schema = OleDbSchemaGuid.Columns;
+            break;
+        case "primaryKeys":
+            schema = OleDbSchemaGuid.Primary_Keys;
+            break;
+        default:
+            return new JsonObject { ["error"] = $"Unknown schema rowset '{rowset}'" };
+    }
+    var restrictions = request["restrictions"] is JsonArray array
+        ? array.Select(node => (object?)node?.GetValue<string>()).ToArray()
+        : null;
+    var timeoutMs = GetOptionalMilliseconds(request, "timeout");
+
+    var read = Task.Run(() => connection.GetOleDbSchemaTable(schema, restrictions));
+    DataTable table;
+    try
+    {
+        if (timeoutMs > 0 && !read.Wait(timeoutMs))
+        {
+            connections.TryRemove(new KeyValuePair<string, OleDbConnection>(id, connection));
+            read.ContinueWith(_ => connection.Dispose(), TaskScheduler.Default);
+            throw new TimeoutException($"Schema request timed out after {timeoutMs} ms");
+        }
+        table = read.Result ?? new DataTable();
+    }
+    catch (AggregateException ex)
+    {
+        ExceptionDispatchInfo.Capture(ex.InnerException ?? ex).Throw();
+        throw; // unreachable
+    }
+
+    var columns = new JsonArray();
+    foreach (DataColumn column in table.Columns)
+    {
+        columns.Add(new JsonObject
+        {
+            ["name"] = column.ColumnName,
+            ["type"] = ColumnType(column.DataType),
+            ["dataTypeName"] = column.DataType.Name
+        });
+    }
+    var rows = new JsonArray();
+    foreach (DataRow dataRow in table.Rows)
+    {
+        var row = new JsonArray();
+        foreach (var value in dataRow.ItemArray)
+        {
+            row.Add(ToJson(value));
+        }
+        rows.Add(row);
+    }
+    return new JsonObject { ["columns"] = columns, ["rows"] = rows };
 }
 
 // Runs the SQL text and returns the first result set: its columns (name, type category, provider
