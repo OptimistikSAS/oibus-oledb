@@ -27,7 +27,7 @@ managed assemblies are embedded in `OIBusOleDbWindows.exe`. They are used unmodi
 ## .NET runtime
 
 The helper is published self-contained, so `OIBusOleDbWindows.exe` embeds the .NET
-runtime (`Microsoft.NETCore.App`, .NET 10), licensed under the MIT License:
+runtime (`Microsoft.NETCore.App`, .NET 11), licensed under the MIT License:
 
 ```text
 The MIT License (MIT)
