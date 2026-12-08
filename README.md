@@ -158,7 +158,7 @@ Responses:
 ## Development
 
 The TypeScript side builds and its unit tests run on any platform (against a fake child process).
-The helper builds on any platform with the .NET 10 SDK (`EnableWindowsTargeting`), but only runs on
+The helper builds on any platform with the .NET 11 SDK (`EnableWindowsTargeting`), but only runs on
 Windows; Node/npm versions are pinned in `package.json`'s `devEngines` field (on Linux/macOS,
 install with `npm install --force`, since the package declares `os: ["win32"]`). They are not pinned in `engines`,
 which is published and checked when the package is installed: pnpm skips an optional dependency whose `engines` do not
@@ -168,14 +168,14 @@ match, so an exact pin there silently drops the package from an application buil
 npm install             # dev dependencies (typescript, tsx, @types/node)
 npm run build           # tsc -> dist/index.js + dist/index.d.ts
 npm test                # src/**/*.spec.ts: unit tests, plus the integration tests on Windows (see below)
-dotnet build            # compiles the .NET helper for quick local testing (bin/Debug/net10.0-windows/...)
+dotnet build            # compiles the .NET helper for quick local testing (bin/Debug/net11.0-windows/...)
 npm run build:runtimes  # the self-contained single-file helper, into runtimes/win-x64/ (what gets published)
 ```
 
 To use a `dotnet build` output instead of `runtimes/win-x64/`:
 
 ```powershell
-$env:OIBUS_OLEDB_WINDOWS_BINARY = "$(pwd)\bin\Debug\net10.0-windows\OIBusOleDbWindows.exe"
+$env:OIBUS_OLEDB_WINDOWS_BINARY = "$(pwd)\bin\Debug\net11.0-windows\OIBusOleDbWindows.exe"
 ```
 
 `src/helper.integration.spec.ts` runs the real helper against a real provider, on Windows only and
