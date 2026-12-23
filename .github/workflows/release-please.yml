@@ -1,7 +1,7 @@
 name: Release pull request
 
 # Keeps a pull request open with the next version (package.json and package-lock.json) and its CHANGELOG.md, both made from
-# the commits merged since the last release. Merging it publishes nothing: the Publish workflow does. See README.md.
+# the commits merged since the last release. Merging it starts the Publish workflow. See README.md.
 on:
   push:
     branches: [main]

@@ -244,25 +244,27 @@ at the built exe (see [Protocol](#protocol)).
 
 Releases are made from GitHub, without running or tagging anything on a computer. As in OIBus,
 [release-please](https://github.com/googleapis/release-please) prepares the version and the changelog in a
-**release pull request** (`.github/workflows/release-please.yml`). The **Publish** workflow
-(`.github/workflows/publish.yml`) then publishes this version on npm, after an approval on GitHub and one on npm,
+**release pull request** (`.github/workflows/release-please.yml`). Merging it starts the **Publish** workflow
+(`.github/workflows/publish.yml`), which publishes this version on npm, after an approval on GitHub and one on npm,
 and creates a GitHub release holding the same package.
 
 ### Publish a version
 
-1. **Review the release pull request**, named `chore(main): release <version>`. It is opened, then updated, each
+1. **Merge the release pull request**, named `chore(main): release <version>`. It is opened, then updated, each
    time a `fix` or a `feat` is merged into `main`, and changes `package.json`, `package-lock.json` and
    `CHANGELOG.md`. Click **Approve workflows to run** in it to start the CI, then approve and merge it.
-2. **Start the workflow**: in **Actions > Publish**, click **Run workflow** on `main`. Do it right after the merge:
-   it publishes all that is on `main`, including what the changelog does not list yet.
-3. **Approve on GitHub**: a reviewer of the `npm` environment approves the `publish` job, which stages the
+2. **Approve on GitHub**: a reviewer of the `npm` environment approves the `publish` job, which stages the
    version on npm.
-4. **Approve on npm**: a maintainer approves the version with two-factor authentication, in the Staged Packages
+3. **Approve on npm**: a maintainer approves the version with two-factor authentication, in the Staged Packages
    tab of npmjs.com. It cannot be installed before that.
-5. **Nothing more to do**: once npm serves the package, the workflow creates the `v*` tag and the GitHub
+4. **Nothing more to do**: once npm serves the package, the workflow creates the `v*` tag and the GitHub
    release, with the package and the changelog of the version.
 
-Do not change the version or create the tag by hand: the workflow refuses a version that already has a tag.
+The workflow can also be started by hand, to try again after a failure: in **Actions > Publish**, click **Run
+workflow** on `main`. It publishes all that is on `main`, including what the changelog does not list yet.
+
+Do not change the version, the changelog or the tags by hand: a change of `CHANGELOG.md` starts the workflow, which
+refuses a version that already has a tag.
 
 ### Choose the version
 
@@ -285,7 +287,7 @@ version in the same way. When nothing but the version changes, merge a commit wi
 | No release pull request is opened               | Check that a `fix` or a `feat` was merged, and that the last one is published |
 | `publish` cannot authenticate on npm            | Compare the trusted publisher with the settings below                      |
 | `github-release` stops after waiting one hour   | Approve the version on npm, then re-run this job within 7 days             |
-| The staged version must not be released         | Reject it on npm, cancel the workflow, merge the fix and run it again      |
+| The staged version must not be released         | Reject it on npm, cancel the workflow, merge the fix and start it by hand  |
 | A faulty version has been released              | Deprecate it with `npm deprecate`, and publish a fixed one                 |
 
 ### Settings it relies on

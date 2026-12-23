@@ -1,9 +1,12 @@
 name: Publish
 
-# Started by hand from main (Actions > Publish > Run workflow), once the release pull request (release-please.yml) is
-# merged: builds the version of package.json, stages it on npm, then creates its tag and its GitHub release when npm serves
-# it. See README.md.
+# Started by the merge of the release pull request (release-please.yml), or by hand from main (Actions > Publish > Run
+# workflow): builds the version of package.json, stages it on npm, then creates its tag and its GitHub release when npm
+# serves it. See README.md.
 on:
+  push:
+    branches: [main]
+    paths: [CHANGELOG.md] # only changed by the release pull request
   workflow_dispatch:
 
 concurrency:
