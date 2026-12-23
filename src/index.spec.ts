@@ -371,12 +371,35 @@ describe('OleDbBridge', () => {
     await next;
   });
 
-  it('fails a send() issued while spawning failed', async () => {
+  it('fails the pending requests when the process cannot be spawned, and spawns another one for the next command', async () => {
     const bridge = createBridge();
     const pending = bridge.send({ command: 'connect', id: 'a' });
     lastChild.emit('error', new Error('spawn ENOENT'));
     await assert.rejects(pending, { message: 'spawn ENOENT' });
-    await assert.rejects(bridge.send({ command: 'connect', id: 'a' }), { message: 'spawn ENOENT' });
+
+    const next = bridge.send({ command: 'connect', id: 'b' });
+    assert.strictEqual(spawnMock.mock.calls.length, 2);
+    lastChild.respond({ requestId: lastChild.lastRequest().requestId, ok: true });
+    assert.strictEqual((await next).ok, true);
+  });
+
+  it('resolves the helper each time it starts a process, when it is not given one', async () => {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const bridge = new OleDbBridge(undefined, spawnMock as any);
+      for (const binary of ['first.exe', 'second.exe']) {
+        process.env.OIBUS_OLEDB_WINDOWS_BINARY = binary;
+        const pending = bridge.send({ command: 'x', id: 'a' });
+        lastChild.emit('exit', 1, null);
+        await assert.rejects(pending);
+      }
+      assert.deepStrictEqual(
+        spawnMock.mock.calls.map(call => call.arguments[0]),
+        ['first.exe', 'second.exe']
+      );
+    } finally {
+      delete process.env.OIBUS_OLEDB_WINDOWS_BINARY;
+    }
   });
 
   it('stop() kills the process and rejects anything still pending', async () => {

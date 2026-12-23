@@ -140,8 +140,9 @@ export function oleDbTypeName(typeCode: number): string {
 
 /**
  * Category of the .NET type of a column:
- * - `string`, `number` and `boolean` columns give JSON values of that type (except 64-bit integers beyond
- *   `Number.MAX_SAFE_INTEGER` and non-finite floating-point numbers, given as strings so that no digit is lost);
+ * - `string`, `number` and `boolean` columns give JSON values of that type (except 64-bit integers and decimals
+ *   beyond `Number.MAX_SAFE_INTEGER` and non-finite floating-point numbers, given as strings so that no digit is lost;
+ *   other decimals are rounded to the precision of a JavaScript number, about 16 digits);
  * - `datetime` columns give ISO 8601 strings with milliseconds and **without offset** (`2026-01-01T10:00:00.000`): OLE DB
  *   timestamps carry no time zone, interpreting them is the caller's job;
  * - `datetimeoffset` columns give ISO 8601 strings with their offset (`2026-01-01T10:00:00.000+01:00`);
@@ -361,11 +362,11 @@ export class OleDbBridge {
   private readonly pending = new Map<string, PendingRequest>();
   private readonly abandonedIds = new Set<string>();
   private nextRequestId = 1;
-  private startupError: Error | null = null;
   private stderr = '';
 
+  /** Without `binaryPath`, the bundled helper is resolved, and its extracted copy checked, each time a process starts */
   constructor(
-    private readonly binaryPath: string = resolveOleDbBinaryPath(),
+    private readonly binaryPath?: string,
     private readonly spawnFn: typeof spawn = spawn
   ) {}
 
@@ -385,9 +386,6 @@ export class OleDbBridge {
       return Promise.reject(new Error('Not connected'));
     }
     this.ensureStarted();
-    if (this.startupError) {
-      return Promise.reject(this.startupError);
-    }
     const child = this.child!;
     const requestId = String(this.nextRequestId++);
     return new Promise<OleDbResponse>((resolve, reject) => {
@@ -447,9 +445,8 @@ export class OleDbBridge {
     if (this.child) {
       return;
     }
-    this.startupError = null;
     this.stderr = '';
-    const child = this.spawnFn(this.binaryPath, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = this.spawnFn(this.binaryPath ?? resolveOleDbBinaryPath(), [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.child = child;
 
     const splitter = new LineSplitter();
@@ -486,7 +483,8 @@ export class OleDbBridge {
       if (this.child !== child) {
         return;
       }
-      this.startupError = error;
+      // The process did not start, or cannot be used any more: the next command starts another one
+      this.child = null;
       this.failAll(error);
     });
     child.on('exit', (code, signal) => {
