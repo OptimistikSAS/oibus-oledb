@@ -240,22 +240,62 @@ at the built exe (see [Protocol](#protocol)).
 
 ## Release
 
-Releases are published from GitHub, by `.github/workflows/publish.yml`:
+Releases are published from GitHub, by the **Publish** workflow (`.github/workflows/publish.yml`): nothing has
+to be run or tagged on a computer. A release needs two approvals, one on GitHub and one on npm, and ends with a
+GitHub release holding the same package as npm.
 
-1. Bump `version` in `package.json` and `package-lock.json` (`npm version <version> --no-git-tag-version`) in
-   a pull request, and merge it. A pre-release version (e.g. `1.5.0-beta.0`) goes to the `next` dist-tag.
-2. In **Actions > Publish**, click **Run workflow** on `main`. The workflow stops at once when the version is
-   already on npm or already has a tag.
-3. When the package is built and tested, a reviewer of the `npm` environment approves the `publish` job, which
-   stages the version on npm.
-4. A maintainer approves the staged version with two-factor authentication, in the Staged Packages tab of
-   npmjs.com. The version cannot be installed before that.
-5. The workflow then creates the `v*` tag and the GitHub release, with the package and the list of the merged
-   pull requests. It waits for one hour: after a later approval, re-run its `github-release` job within 7 days.
+### Publish a version
+
+1. **Bump the version** in a pull request, and merge it: `version` in `package.json` and `package-lock.json`,
+   with `npm version <version> --no-git-tag-version` or in the editor of GitHub. A pre-release version (e.g.
+   `1.5.0-beta.0`) goes to the `next` dist-tag instead of `latest`: use one to try a release.
+2. **Start the workflow**: in **Actions > Publish**, click **Run workflow** on `main`. It builds, tests and
+   packs the version of `package.json`.
+3. **Approve on GitHub**: a reviewer of the `npm` environment approves the `publish` job, which stages the
+   version on npm.
+4. **Approve on npm**: a maintainer approves the version with two-factor authentication, in the Staged Packages
+   tab of npmjs.com. It cannot be installed before that.
+5. **Nothing more to do**: once npm serves the package, the workflow creates the `v*` tag and the GitHub
+   release, with the package and the list of the merged pull requests.
 
 Do not create the tag by hand: it does not start anything, and the workflow refuses a version that has one.
 
-The workflow has three jobs, so that nothing installed from npm ever runs with the right to publish:
+### When something goes wrong
+
+| What happens                                    | What to do                                                                 |
+| ----------------------------------------------- | -------------------------------------------------------------------------- |
+| The version is already on npm                   | Bump the version: npm never accepts the same one twice                     |
+| The tag already exists                          | Bump the version, or have an administrator delete a tag created by mistake |
+| `publish` cannot authenticate on npm            | Compare the trusted publisher with the settings below                      |
+| `github-release` stops after waiting one hour   | Approve the version on npm, then re-run this job within 7 days             |
+| The staged version must not be released         | Reject it on npm and cancel the workflow: no tag or release is created     |
+| A faulty version has been released              | Deprecate it with `npm deprecate`, and publish a fixed one                 |
+
+### Settings it relies on
+
+On GitHub, in the settings of the repository:
+
+- **Environments > `npm`**: required reviewers, deployments from the `main` branch only, no bypass for the
+  administrators.
+- **Rules**: `main` only changes through a reviewed pull request that passes the CI, and a `v*` tag cannot be
+  moved or deleted. The workflow has to be allowed to create these tags.
+
+On npmjs.com, in the settings of the package:
+
+- **Trusted publisher**: GitHub Actions, repository `OptimistikSAS/oibus-oledb`, workflow `publish.yml`,
+  environment `npm`, allowed to stage a version but not to publish it directly. It cannot be edited, only
+  replaced, and a new one expires when it has not published within 2 days: replace it right before a release.
+- **Publishing access**: two-factor authentication required and tokens disallowed.
+
+```bash
+npm trust list @oibus/oledb
+npm trust revoke --id <id> @oibus/oledb
+npm trust github @oibus/oledb --file publish.yml --repo OptimistikSAS/oibus-oledb --env npm --allow-stage-publish
+```
+
+### How the workflow is built
+
+It has three jobs, so that nothing installed from npm ever runs with the right to publish:
 
 - `build`, on a Windows runner, with read access only:
   1. `npm run build:runtimes` — runs `build:win-x64` (a plain `dotnet publish -r win-x64
@@ -265,8 +305,7 @@ The workflow has three jobs, so that nothing installed from npm ever runs with t
   3. `npm pack`: the tarball is handed over to the next jobs.
 - `publish`, which holds the OIDC token of npm Trusted Publishing: it installs nothing, and only runs
   `npm stage publish` on this tarball (scoped public package — `publishConfig.access` in `package.json`
-  is already set to `"public"`). Trusted Publishing is configured for this package and for this workflow
-  file name on npmjs.com.
+  is already set to `"public"`).
 - `github-release`, with the right to write to the repository: it checks that npm serves this very tarball,
   then creates the tag and the release.
 
