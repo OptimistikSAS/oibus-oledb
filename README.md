@@ -52,7 +52,8 @@ await connection.disconnect();
 `query()` returns the first result set of the SQL text: its `columns` (name, type category and the
 provider's own type name) and its `records`, one object per row keyed by column name (when several
 columns share a name, the last one wins; unnamed columns, like `COUNT(*)` with some providers, are
-named `Column<position>`). A statement returning no result set gives no column and no record.
+named `Column<position>`). A statement returning no result set gives no column and no record. A result
+larger than 256 MB is refused with an error: query less data at once.
 
 | Column type      | JSON value                                                                                            |
 | ---------------- | ----------------------------------------------------------------------------------------------------- |
@@ -97,7 +98,7 @@ A column `type` is the name `System.Data.OleDb.OleDbType` gives its OLE DB type 
 
 - `connectionTimeout` (ms): enforced by the helper itself, since `OleDbConnection.ConnectionTimeout`
   is read-only and provider-specific. On expiry, `connect()` rejects right away, and the pending
-  connection is disposed whenever the provider gives up.
+  connection is disposed if the provider ever gives up.
 - `timeout` (ms) of `query()`: applied twice — as `OleDbCommand.CommandTimeout` (in seconds, rounded
   up, for the providers supporting it), and as a cancellation of the command (`OleDbCommand.Cancel()`)
   after `timeout` ms, also checked between rows while a large result set is read. The query then
@@ -107,7 +108,16 @@ A column `type` is the name `System.Data.OleDb.OleDbType` gives its OLE DB type 
   <timeout> ms` and the connection is dropped (disposed once the provider gives up): disconnect it and
   open a new one.
 
-Not set (or 0): no timeout.
+Not set (or 0): no timeout at all, not even the 30 s `OleDbCommand` applies by default.
+
+The driver itself waits 5 s more than the timeout of a request, for a provider that ignores the
+cancellation: the request then rejects with `<...> timed out after <timeout> ms: the OLE DB provider does
+not respond`. `disconnect()` gives what the connection is still running 10 s to end.
+
+A call that does not return cannot be interrupted: only the end of the process running it ends it. So
+when a provider does not answer in time, the driver gives up the connection (its next requests are
+rejected with `"Not connected"`) and **retires** the helper process: the other connections it holds keep
+working, new connections get a new process, and the old one is stopped with its last connection.
 
 ## Architecture
 
@@ -117,7 +127,7 @@ stdio JSON protocol: each connection is tracked by a UUID `id`, and every reques
 `requestId` so responses (which can arrive out of order across connections) get matched back to the
 right caller. Commands on the same connection id run in strict arrival order (an OLE DB connection
 runs one command at a time), while commands on different connection ids run concurrently. When
-stdin closes, the process drains all in-flight work before exiting.
+stdin closes, the process drains all in-flight work before exiting, for 30 s at most.
 
 Each connection gets its own `OleDbConnection` on the .NET side, so different connections can target
 different providers and databases. **Connect is idempotent and self-healing**: an open connection is
@@ -130,7 +140,7 @@ one.
 stdin and stdout are read and written as UTF-8 explicitly, whatever the console code page, so
 non-ASCII SQL text and values go through unchanged. If the helper exits unexpectedly, every pending
 request is rejected with its exit code and the end of what it wrote to stderr (where the .NET
-runtime reports crashes).
+runtime reports crashes), and the next connection starts a new one.
 
 ## Works inside a `pkg`-bundled application too
 
@@ -139,7 +149,8 @@ Inside a [`@yao-pkg/pkg`](https://github.com/yao-pkg/pkg) bundle, paths resolved
 `child_process.spawn()` needs a real file. So when `process.pkg` is set, `resolveOleDbBinaryPath()`
 extracts the embedded helper to `<extract dir>/oibus-oledb/<content hash>/OIBusOleDbWindows.exe` and
 spawns it from there. The extract dir is the folder named by the `OIBUS_OLEDB_EXTRACT_DIR` environment
-variable, or else the temporary folder of the operating system.
+variable, or else the local application data folder of the Windows account running the process
+(`%LOCALAPPDATA%`), which other users cannot write to.
 
 The folder is named after the helper's content: several applications on the same machine (two
 OIBus services, for instance) share one extracted copy per helper version, an already extracted copy
@@ -147,11 +158,11 @@ is reused (Windows forbids replacing an executable while it runs), and a new ver
 folder. A copy is written under a per-process temporary name and renamed into place (atomic on the
 same volume), so that no process ever spawns a partially written file.
 
-An extracted copy is only spawned once its SHA-256 matches the embedded helper. A copy altered in the
-extract dir, which may be writable by other users (the temporary folder is), is replaced; when it
-cannot be replaced because another process runs it, the connection fails instead of running it. Point
-`OIBUS_OLEDB_EXTRACT_DIR` to a folder only the service account can write to (for OIBus, a folder of its
-data folder, for instance) to keep other users from planting a file there at all.
+An extracted copy is only spawned once its SHA-256 matches the embedded helper. An altered copy is
+replaced; when it cannot be replaced because another process runs it, the connection fails instead of
+running it. Any other file found next to the helper is removed first, so that it
+runs from a folder holding nothing else. When `OIBUS_OLEDB_EXTRACT_DIR` is set, point it to a folder only the
+service account can write to (for OIBus, a folder of its data folder, for instance).
 
 The consuming application still needs to tell `pkg` to embed the helper. Add the `runtimes/win-x64`
 folder to its `pkg.assets`:
@@ -166,7 +177,8 @@ folder to its `pkg.assets`:
 
 Newline-delimited JSON on stdin/stdout, requests/responses correlated by `requestId`. `ok` only ever
 appears on `connect`/`disconnect`; `query` and `schema` responses carry no `ok` at all — `error`'s
-presence is the only failure signal. Rows are sent as arrays in column order (the TypeScript side
+presence is the only failure signal, and `"abandoned": true` next to it tells that the call is still
+running in the helper (see [Timeouts](#timeouts)). Rows are sent as arrays in column order (the TypeScript side
 builds the records). Timeouts are in milliseconds and optional. `schema` reads the `tables`,
 `columns` or `primaryKeys` rowset with its OLE DB restrictions (catalog, schema, table... — `null`
 for none) and returns it as a query result, with the rowset's own column names.
@@ -186,6 +198,7 @@ Responses:
 {"requestId":"3","columns":[{"name":"TABLE_CATALOG","type":"string","dataTypeName":"String"},{"name":"COLUMN_NAME","type":"string","dataTypeName":"String"},{"name":"DATA_TYPE","type":"number","dataTypeName":"UInt16"}],"rows":[["master","timestamp",135]]}
 {"requestId":"4","ok":true}
 {"requestId":"5","error":"Query timed out after 30000 ms"}
+{"requestId":"6","error":"Schema request timed out after 30000 ms","abandoned":true}
 ```
 
 ## Development
@@ -228,15 +241,20 @@ at the built exe (see [Protocol](#protocol)).
 ## Release
 
 Releases are cut by pushing a `v*` tag (e.g. `v0.1.0`) — see `.github/workflows/publish.yml`. That
-workflow, on a Windows runner:
+workflow has two jobs, so that nothing installed from npm ever runs with the right to publish:
 
-1. `npm run build:runtimes` — runs `build:win-x64` (a plain `dotnet publish -r win-x64
-   --self-contained -p:PublishSingleFile=true -o runtimes/win-x64`), so the same command can be run
-   locally to reproduce exactly what CI ships.
-2. `npm run build` (the TypeScript side), then the unit and integration tests.
-3. `npm publish` (scoped public package — `publishConfig.access` in `package.json` is already set
-   to `"public"`), through npm Trusted Publishing (OIDC): configure it for this package on
-   npmjs.com before the first release.
+- `build`, on a Windows runner, with read access only:
+  1. `npm run build:runtimes` — runs `build:win-x64` (a plain `dotnet publish -r win-x64
+     --self-contained -p:PublishSingleFile=true -o runtimes/win-x64`), so the same command can be run
+     locally to reproduce exactly what CI ships.
+  2. `npm run build` (the TypeScript side), then the unit and integration tests.
+  3. `npm pack`: the tarball is handed over to the next job.
+- `publish`, which holds the OIDC token of npm Trusted Publishing: it installs nothing, and only runs
+  `npm publish` on this tarball (scoped public package — `publishConfig.access` in `package.json` is
+  already set to `"public"`). Trusted Publishing is configured for this package and for this workflow
+  file name on npmjs.com.
+
+The actions are pinned to a commit: a tag can be moved.
 
 Bump `version` in `package.json` before tagging — npm will reject a publish that reuses an existing
 version. `dist/` and `runtimes/` are gitignored (built fresh by CI at publish time, never committed).

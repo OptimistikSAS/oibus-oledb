@@ -3,13 +3,20 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createInterface } from 'node:readline';
 
 const BINARY_NAME = 'OIBusOleDbWindows.exe';
 const BINARY_ENV_OVERRIDE = 'OIBUS_OLEDB_WINDOWS_BINARY';
 const EXTRACT_DIR_ENV = 'OIBUS_OLEDB_EXTRACT_DIR';
 // Kept in the error raised when the helper exits unexpectedly (the .NET runtime reports crashes there)
 const MAX_STDERR_LENGTH = 4096;
+/** Longest line read from the helper, in bytes. It answers with an error rather than sending one that long. */
+const MAX_LINE_LENGTH = 500_000_000;
+/** How long the helper may take to close a connection, in ms: past it, what the connection was running is not waited for */
+const DISCONNECT_TIMEOUT = 10_000;
+/** How long the helper may take to answer past a timeout it applies itself, in ms: it only does when the provider does not return */
+const ANSWER_MARGIN = 5_000;
+/** Longest delay of a timer, in ms: a longer one would fire at once */
+const MAX_TIMER_DELAY = 2_147_483_647;
 
 /**
  * Information on an open connection, from the OLE DB provider, with how it writes identifiers in SQL. The fields a
@@ -177,6 +184,8 @@ interface OleDbResponse {
   requestId?: string;
   ok?: boolean;
   error?: string;
+  /** The helper gave up on a call to the provider, which is still running in the process */
+  abandoned?: boolean;
   info?: OleDbConnectionInfo;
   columns?: Array<OleDbColumn>;
   rows?: Array<Array<OleDbValue>>;
@@ -195,7 +204,7 @@ const ARCH_FOLDERS: Partial<Record<NodeJS.Architecture, string>> = {
  * When the calling application is itself bundled with `pkg` (or `@yao-pkg/pkg`), `__dirname`-relative paths resolve
  * inside pkg's virtual snapshot filesystem: `fs` reads work there, but `child_process.spawn()` needs a real file. The
  * binary is then extracted first (see `extractFromPkgSnapshotIfNeeded`), into the folder named by OIBUS_OLEDB_EXTRACT_DIR,
- * or else the temporary folder of the operating system.
+ * or else the local application data folder of the Windows account running the process.
  */
 export function resolveOleDbBinaryPath(): string {
   const override = process.env[BINARY_ENV_OVERRIDE];
@@ -207,7 +216,15 @@ export function resolveOleDbBinaryPath(): string {
     throw new Error(`Unsupported architecture for the OLE DB Windows helper: ${process.arch}`);
   }
   const bundledPath = path.join(__dirname, '..', 'runtimes', archFolder, BINARY_NAME);
-  return extractFromPkgSnapshotIfNeeded(bundledPath, process.env[EXTRACT_DIR_ENV] || os.tmpdir());
+  return extractFromPkgSnapshotIfNeeded(bundledPath, process.env[EXTRACT_DIR_ENV] || defaultExtractDir());
+}
+
+/**
+ * Where the helper is extracted by default: a folder of the Windows account running the process, that other users cannot
+ * write to.
+ */
+function defaultExtractDir(): string {
+  return process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
 }
 
 function sha256(content: Buffer): string {
@@ -224,6 +241,21 @@ function hasHash(filePath: string, hash: string): boolean {
 }
 
 /**
+ * Removes whatever is next to the extracted helper, except the copy another process may be writing: the helper
+ * runs from a folder holding nothing else. Throws when something cannot be removed.
+ */
+function removeForeignFiles(extractedPath: string): void {
+  const folder = path.dirname(extractedPath);
+  const name = path.basename(extractedPath).toLowerCase();
+  for (const entry of fs.readdirSync(folder)) {
+    const entryName = entry.toLowerCase();
+    if (entryName !== name && !(entryName.startsWith(`${name}.`) && /^\d+\.tmp$/.test(entryName.slice(name.length + 1)))) {
+      fs.rmSync(path.join(folder, entry), { recursive: true, force: true });
+    }
+  }
+}
+
+/**
  * Outside of a pkg bundle, returns the bundled path unchanged. Inside one (`process.pkg` is set), copies the binary
  * out of the snapshot to `<extractDir>/oibus-oledb/<content hash>/` and returns that path.
  *
@@ -234,12 +266,13 @@ function hasHash(filePath: string, hash: string): boolean {
  * spawns a partially written file; when another process won the race, its copy is used.
  *
  * An extracted copy is only ever spawned after its SHA-256 was checked against the bundled binary: a copy that was
- * altered in the extraction folder (which may be writable by other users, as the temporary folder is) is replaced, and
- * when it cannot be replaced (another process runs it), an error is thrown instead of running it.
+ * altered in the extraction folder (which may be writable by other users, as a temporary folder can be) is replaced, and
+ * when it cannot be replaced (another process runs it), an error is thrown instead of running it. Any other file found
+ * next to it is removed.
  *
  * Exported for this package's own tests — not part of the public API.
  */
-export function extractFromPkgSnapshotIfNeeded(bundledPath: string, extractDir: string = os.tmpdir()): string {
+export function extractFromPkgSnapshotIfNeeded(bundledPath: string, extractDir: string = defaultExtractDir()): string {
   if (!('pkg' in process)) {
     return bundledPath;
   }
@@ -247,6 +280,7 @@ export function extractFromPkgSnapshotIfNeeded(bundledPath: string, extractDir: 
   const hash = sha256(content);
   const extractedPath = path.join(extractDir, 'oibus-oledb', hash.slice(0, 16), path.basename(bundledPath));
   if (hasHash(extractedPath, hash)) {
+    removeForeignFiles(extractedPath);
     return extractedPath;
   }
   fs.mkdirSync(path.dirname(extractedPath), { recursive: true });
@@ -264,10 +298,51 @@ export function extractFromPkgSnapshotIfNeeded(bundledPath: string, extractDir: 
   if (!hasHash(extractedPath, hash)) {
     throw new Error(`The extracted OLE DB helper ${extractedPath} does not match the bundled one (SHA-256 mismatch): it was not run`);
   }
+  removeForeignFiles(extractedPath);
   return extractedPath;
 }
 
+/** Splits the output of the helper into lines. `node:readline` throws, where nothing can catch it, on a line too long for a string. */
+class LineSplitter {
+  private chunks: Array<Buffer> = [];
+  private length = 0;
+
+  /** The lines this chunk completes. Throws when a line is longer than `MAX_LINE_LENGTH`. */
+  push(chunk: Buffer): Array<string> {
+    const lines: Array<string> = [];
+    let start = 0;
+    for (let end = chunk.indexOf(0x0a); end !== -1; end = chunk.indexOf(0x0a, start)) {
+      this.append(chunk.subarray(start, end));
+      lines.push(Buffer.concat(this.chunks, this.length).toString('utf8'));
+      this.chunks = [];
+      this.length = 0;
+      start = end + 1;
+    }
+    this.append(chunk.subarray(start));
+    return lines;
+  }
+
+  private append(chunk: Buffer): void {
+    this.length += chunk.length;
+    if (this.length > MAX_LINE_LENGTH) {
+      throw new Error(`line longer than ${MAX_LINE_LENGTH} bytes`);
+    }
+    this.chunks.push(chunk);
+  }
+}
+
+/** How long the helper may take to answer a command before its connection is given up, and the error it then fails with */
+export interface AnswerLimit {
+  delay: number;
+  message: string;
+  /** Also counts the time the command waits for the previous ones of its connection, instead of starting once they are done */
+  immediate?: boolean;
+}
+
 interface PendingRequest {
+  id: string;
+  limit?: AnswerLimit;
+  timer?: NodeJS.Timeout;
   resolve: (response: OleDbResponse) => void;
   reject: (error: Error) => void;
 }
@@ -276,10 +351,15 @@ interface PendingRequest {
  * Manages exactly one OIBusOleDbWindows child process and multiplexes any number of concurrent logical connections
  * over it via a per-connection `id` and a per-request `requestId` for response correlation — responses can arrive out
  * of order across connections. `spawnFn` is injectable so tests can supply a fake child process.
+ *
+ * A call that does not return cannot be interrupted: it ends with the process running it. Its connection is then given
+ * up, and the bridge retired: new connections use another process, and this one is stopped once its other connections,
+ * which still work, are closed (see `acquireBridge()` and `releaseBridge()`).
  */
 export class OleDbBridge {
   private child: ChildProcessWithoutNullStreams | null = null;
   private readonly pending = new Map<string, PendingRequest>();
+  private readonly abandonedIds = new Set<string>();
   private nextRequestId = 1;
   private startupError: Error | null = null;
   private stderr = '';
@@ -289,11 +369,21 @@ export class OleDbBridge {
     private readonly spawnFn: typeof spawn = spawn
   ) {}
 
+  /** Number of connections using this bridge */
+  references = 0;
+  /** Whether a call that nothing can end is still running in the process: no new connection may use it */
+  retired = false;
+
   get isRunning(): boolean {
     return this.child !== null;
   }
 
-  send(command: Record<string, unknown>): Promise<OleDbResponse> {
+  /** Sends a command of the connection `command.id`. Past its limit, if any, the connection is given up (see `abandon()`). */
+  send(command: Record<string, unknown>, limit?: AnswerLimit): Promise<OleDbResponse> {
+    const id = String(command.id);
+    if (this.abandonedIds.has(id)) {
+      return Promise.reject(new Error('Not connected'));
+    }
     this.ensureStarted();
     if (this.startupError) {
       return Promise.reject(this.startupError);
@@ -301,8 +391,15 @@ export class OleDbBridge {
     const child = this.child!;
     const requestId = String(this.nextRequestId++);
     return new Promise<OleDbResponse>((resolve, reject) => {
-      this.pending.set(requestId, { resolve, reject });
-      child.stdin.write(`${JSON.stringify({ ...command, requestId })}\n`);
+      const line = JSON.stringify({ ...command, requestId });
+      const request: PendingRequest = { id, limit, resolve, reject };
+      this.pending.set(requestId, request);
+      if (limit?.immediate) {
+        this.startTimer(request);
+      } else {
+        this.startNextTimer(id);
+      }
+      child.stdin.write(`${line}\n`);
     });
   }
 
@@ -314,6 +411,38 @@ export class OleDbBridge {
     this.failAll(new Error('OLE DB helper process was stopped'));
   }
 
+  /** The helper runs the commands of a connection one after the other: the time of a command starts once it is the first one left */
+  private startNextTimer(id: string): void {
+    for (const request of this.pending.values()) {
+      if (request.id === id) {
+        this.startTimer(request);
+        return;
+      }
+    }
+  }
+
+  private startTimer(request: PendingRequest): void {
+    const { id, limit } = request;
+    if (limit && !request.timer) {
+      request.timer = setTimeout(() => this.abandon(id, new Error(limit.message)), Math.min(limit.delay, MAX_TIMER_DELAY));
+    }
+  }
+
+  /** Gives up a connection whose command does not return: fails its pending requests, and retires the bridge */
+  private abandon(id: string, error: Error): void {
+    this.retired = true;
+    this.abandonedIds.add(id);
+    // Closes the connection should the command end after all. Sent without `requestId`: nothing waits for the answer.
+    this.child?.stdin.write(`${JSON.stringify({ command: 'disconnect', id })}\n`);
+    for (const [requestId, request] of this.pending) {
+      if (request.id === id) {
+        this.pending.delete(requestId);
+        clearTimeout(request.timer);
+        request.reject(error);
+      }
+    }
+  }
+
   private ensureStarted(): void {
     if (this.child) {
       return;
@@ -323,7 +452,30 @@ export class OleDbBridge {
     const child = this.spawnFn(this.binaryPath, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     this.child = child;
 
-    createInterface({ input: child.stdout }).on('line', line => this.handleLine(line));
+    const splitter = new LineSplitter();
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (this.child !== child) {
+        return;
+      }
+      let lines: Array<string>;
+      try {
+        lines = splitter.push(chunk);
+      } catch (error) {
+        // Nothing tells the end of this answer from the next one: the process is replaced
+        this.child = null;
+        child.kill();
+        this.failAll(new Error(`OLE DB helper sent an answer that cannot be read: ${(error as Error).message}`));
+        return;
+      }
+      for (const line of lines) {
+        this.handleLine(line);
+      }
+    });
+    // Without a listener, an error of these streams (writing to a helper that just exited, for instance) would crash the
+    // whole application. The helper can't be used any more: its exit, handled below, fails the pending requests.
+    for (const stream of [child.stdin, child.stdout, child.stderr]) {
+      stream.on('error', () => child.kill());
+    }
     // Always consumed, so that the helper never blocks on a full stderr pipe
     child.stderr.on('data', (chunk: Buffer) => {
       this.stderr = (this.stderr + chunk.toString()).slice(-MAX_STDERR_LENGTH);
@@ -358,11 +510,16 @@ export class OleDbBridge {
     if (!requestId) {
       return;
     }
+    if (response.abandoned) {
+      this.retired = true;
+    }
     const pending = this.pending.get(requestId);
     if (!pending) {
       return;
     }
     this.pending.delete(requestId);
+    clearTimeout(pending.timer);
+    this.startNextTimer(pending.id);
     pending.resolve(response);
   }
 
@@ -370,27 +527,30 @@ export class OleDbBridge {
     const pending = Array.from(this.pending.values());
     this.pending.clear();
     for (const request of pending) {
+      clearTimeout(request.timer);
       request.reject(error);
     }
   }
 }
 
 let sharedBridge: OleDbBridge | null = null;
-let refCount = 0;
 let bridgeFactory: () => OleDbBridge = () => new OleDbBridge();
 
 function acquireBridge(): OleDbBridge {
-  if (!sharedBridge) {
+  if (!sharedBridge || sharedBridge.retired) {
     sharedBridge = bridgeFactory();
   }
-  refCount++;
+  sharedBridge.references++;
   return sharedBridge;
 }
 
-function releaseBridge(): void {
-  refCount = Math.max(0, refCount - 1);
-  if (refCount === 0 && sharedBridge) {
-    sharedBridge.stop();
+function releaseBridge(bridge: OleDbBridge): void {
+  bridge.references--;
+  if (bridge.references > 0) {
+    return;
+  }
+  bridge.stop();
+  if (sharedBridge === bridge) {
     sharedBridge = null;
   }
 }
@@ -404,7 +564,6 @@ export function __resetSharedBridgeForTesting(factory?: () => OleDbBridge): void
     sharedBridge.stop();
   }
   sharedBridge = null;
-  refCount = 0;
   bridgeFactory = factory ?? (() => new OleDbBridge());
 }
 
@@ -432,6 +591,13 @@ function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** The helper applies the timeouts itself: it only fails to answer past them when the provider does not return. No limit without timeout. */
+function answerLimit(timeout: number | undefined, what: string): AnswerLimit | undefined {
+  return timeout && timeout > 0
+    ? { delay: timeout + ANSWER_MARGIN, message: `${what} timed out after ${timeout} ms: the OLE DB provider does not respond` }
+    : undefined;
+}
+
 /**
  * One logical OLE DB connection. Any number of `OleDbConnection`s — against the same or different providers and
  * databases — share a single OIBusOleDbWindows child process, spawned lazily on the first `connect()` and stopped once
@@ -457,13 +623,16 @@ export class OleDbConnection {
     const bridge = acquireBridge();
     const id = crypto.randomUUID();
     try {
-      const response = await bridge.send({ command: 'connect', id, connectionString, connectionTimeout: options.connectionTimeout });
+      const response = await bridge.send(
+        { command: 'connect', id, connectionString, connectionTimeout: options.connectionTimeout },
+        answerLimit(options.connectionTimeout, 'Connection')
+      );
       if (!response.ok) {
         throw new Error(response.error ?? 'Unknown error while connecting');
       }
       return new OleDbConnection(id, bridge, response.info!);
     } catch (error) {
-      releaseBridge();
+      releaseBridge(bridge);
       throw error;
     }
   }
@@ -471,14 +640,18 @@ export class OleDbConnection {
   /**
    * Runs the SQL text and returns the columns and the records of its first result set (none for a statement returning
    * no result set). On failure (provider error, timeout, connection lost...), rejects with the provider's message;
-   * logging it is left to the caller. A connection whose query failed because the connection was lost stays unusable:
-   * disconnect it and open a new one.
+   * logging it is left to the caller. A connection whose query failed because the connection was lost, or because the
+   * provider did not stop it after its timeout, stays unusable: disconnect it and open a new one. A result larger than
+   * 256 MB is refused.
    */
   async query(sql: string, options: OleDbQueryOptions = {}): Promise<OleDbQueryResult> {
     if (this.closed) {
       throw new Error('Connection is closed');
     }
-    const response = await this.bridge.send({ command: 'query', id: this.id, sql, timeout: options.timeout });
+    const response = await this.bridge.send(
+      { command: 'query', id: this.id, sql, timeout: options.timeout },
+      answerLimit(options.timeout, 'Query')
+    );
     if (response.error) {
       throw new Error(response.error);
     }
@@ -539,25 +712,32 @@ export class OleDbConnection {
     if (this.closed) {
       throw new Error('Connection is closed');
     }
-    const response = await this.bridge.send({ command: 'schema', id: this.id, rowset, restrictions, timeout: options.timeout });
+    const response = await this.bridge.send(
+      { command: 'schema', id: this.id, rowset, restrictions, timeout: options.timeout },
+      answerLimit(options.timeout, 'Schema request')
+    );
     if (response.error) {
       throw new Error(response.error);
     }
     return toRecords(response.columns ?? [], response.rows ?? []);
   }
 
+  /** Closes the connection. What it is still running gets 10 s to end, then is given up: its promise rejects. */
   async disconnect(): Promise<void> {
     if (this.closed) {
       return;
     }
     this.closed = true;
     try {
-      await this.bridge.send({ command: 'disconnect', id: this.id });
+      await this.bridge.send(
+        { command: 'disconnect', id: this.id },
+        { delay: DISCONNECT_TIMEOUT, message: 'Connection closed before the OLE DB provider answered', immediate: true }
+      );
     } catch {
       // Best-effort: the helper may already be gone (crash, prior stop). Either way this connection's slot on the
       // shared bridge is released below.
     } finally {
-      releaseBridge();
+      releaseBridge(this.bridge);
     }
   }
 }
