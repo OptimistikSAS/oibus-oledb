@@ -250,9 +250,16 @@ workflow has two jobs, so that nothing installed from npm ever runs with the rig
   2. `npm run build` (the TypeScript side), then the unit and integration tests.
   3. `npm pack`: the tarball is handed over to the next job.
 - `publish`, which holds the OIDC token of npm Trusted Publishing: it installs nothing, and only runs
-  `npm publish` on this tarball (scoped public package — `publishConfig.access` in `package.json` is
-  already set to `"public"`). Trusted Publishing is configured for this package and for this workflow
+  `npm stage publish` on this tarball (scoped public package — `publishConfig.access` in `package.json`
+  is already set to `"public"`). Trusted Publishing is configured for this package and for this workflow
   file name on npmjs.com.
+
+A release needs two approvals:
+
+1. On GitHub, a reviewer of the `npm` environment approves the `publish` job.
+2. On npm, a maintainer approves the staged version with two-factor authentication, in the Staged Packages
+   tab of npmjs.com or with `npm stage list @oibus/oledb` then `npm stage approve <stage-id>`. The version
+   cannot be installed before that.
 
 The actions are pinned to a commit: a tag can be moved.
 

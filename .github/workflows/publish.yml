@@ -57,11 +57,13 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Publishes the tarball of the previous job, and nothing else: no checkout and no `npm ci`, so that no dependency ever
-  # runs next to the right to publish. npm Trusted Publishing is configured on npmjs.com for this workflow file name.
+  # Stages the tarball of the previous job, and nothing else: no checkout and no `npm ci`, so that no dependency ever runs
+  # next to the right to publish. npm Trusted Publishing is configured on npmjs.com for this workflow file name.
   publish:
     needs: build
     runs-on: ubuntu-latest
+    # Protected in the settings of the repository: a reviewer approves the job, and only v* tags can use it
+    environment: npm
     permissions:
       id-token: write # required for npm Trusted Publishing (OIDC) — no NPM_TOKEN secret needed
 
@@ -81,11 +83,12 @@ jobs:
 
       # Pre-release tags (v1.5.0-beta.0, v2.0.0-rc.1…) go to the "next" dist-tag so they never
       # become "latest"; users opt in with `npm install @oibus/oledb@next`.
-      - name: Publish to npm
+      # The version is only staged: it goes live once a maintainer approves it on npmjs.com with 2FA (npm >= 11.15).
+      - name: Stage the version on npm
         shell: bash
         run: |
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            npm publish ./*.tgz --provenance --tag next
+            npm stage publish ./*.tgz --provenance --tag next
           else
-            npm publish ./*.tgz --provenance
+            npm stage publish ./*.tgz --provenance
           fi
