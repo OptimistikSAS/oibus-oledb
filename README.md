@@ -256,7 +256,7 @@ and creates a GitHub release holding the same package.
 2. **Approve on GitHub**: a reviewer of the `npm` environment approves the `publish` job, which stages the
    version on npm.
 3. **Approve on npm**: a maintainer approves the version with two-factor authentication, in the Staged Packages
-   tab of npmjs.com. It cannot be installed before that.
+   tab of npmjs.com. npm then scans it for malware: it can be installed after about 5 minutes, sometimes more.
 4. **Nothing more to do**: once npm serves the package, the workflow creates the `v*` tag and the GitHub
    release, with the package and the changelog of the version.
 
@@ -287,6 +287,7 @@ version in the same way. When nothing but the version changes, merge a commit wi
 | No release pull request is opened               | Check that a `fix` or a `feat` was merged, and that the last one is published |
 | `publish` cannot authenticate on npm            | Compare the trusted publisher with the settings below                      |
 | `github-release` stops after waiting one hour   | Approve the version on npm, then re-run this job within 7 days             |
+| npm blocks the version after its scan           | Appeal from the notification of npm: no tag or release is created          |
 | The staged version must not be released         | Reject it on npm, cancel the workflow, merge the fix and start it by hand  |
 | A faulty version has been released              | Deprecate it with `npm deprecate`, and publish a fixed one                 |
 
