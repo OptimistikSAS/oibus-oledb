@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Data;
 using System.Data.OleDb;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -18,6 +19,17 @@ using System.Text.Json.Nodes;
 // stdin/stdout are read and written as UTF-8 explicitly: the console code page (often an OEM one on
 // Windows) would otherwise garble non-ASCII characters of SQL queries and connection strings.
 const long MaxSafeInteger = 9_007_199_254_740_991; // Number.MAX_SAFE_INTEGER on the JavaScript side
+// The longest response sent, in characters: a JavaScript string cannot hold much more (about 512 million), and the caller
+// needs several times that memory to parse it
+const int MaxResponseLength = 256_000_000;
+// How long the commands still running may take to end once stdin is closed
+const int DrainTimeoutMs = 30_000;
+
+// A command blocks its thread for as long as the provider takes to answer. Past its minimum, the thread pool only adds
+// about one thread per second: with one thread per CPU (the default), the queries of a few slow connections would hold back
+// the ones of all the others.
+ThreadPool.GetMinThreads(out var minWorkerThreads, out var minCompletionPortThreads);
+ThreadPool.SetMinThreads(Math.Max(minWorkerThreads, 64), minCompletionPortThreads);
 
 var connections = new ConcurrentDictionary<string, OleDbConnection>();
 // The literals of each open connection, read along with its opening (see OpenConnection)
@@ -39,11 +51,19 @@ while ((line = stdin.ReadLine()) != null)
 }
 
 // Drain everything currently chained per connection before actually exiting — a short-lived piped
-// run could otherwise hit stdin EOF and return before its own dispatched work executed.
-await Task.WhenAll(lastOperationByConnection.Values.ToArray());
-foreach (var connection in connections.Values)
+// run could otherwise hit stdin EOF and return before its own dispatched work executed. A provider
+// may never return, though: past the time limit the process kills itself, or it would outlive the
+// application that started it.
+var drain = Task.WhenAll(lastOperationByConnection.Values.ToArray()).ContinueWith(_ =>
 {
-    connection.Dispose();
+    foreach (var connection in connections.Values)
+    {
+        connection.Dispose();
+    }
+}, TaskScheduler.Default);
+if (await Task.WhenAny(drain, Task.Delay(DrainTimeoutMs)) != drain)
+{
+    Process.GetCurrentProcess().Kill();
 }
 return 0;
 
@@ -64,10 +84,14 @@ void ScheduleLine(string rawLine)
         return;
     }
 
-    lastOperationByConnection.AddOrUpdate(
-        id,
-        _ => Task.Run(() => ProcessRequest(request, requestId)),
-        (_, previous) => previous.ContinueWith(_ => ProcessRequest(request, requestId), TaskScheduler.Default)
+    // Only the thread reading stdin adds operations
+    var previous = lastOperationByConnection.TryGetValue(id, out var last) ? last : Task.CompletedTask;
+    var operation = previous.ContinueWith(_ => ProcessRequest(request, requestId), TaskScheduler.Default);
+    lastOperationByConnection[id] = operation;
+    // Forgotten once done, unless another command follows it: connection ids are never reused
+    operation.ContinueWith(
+        done => lastOperationByConnection.TryRemove(new KeyValuePair<string, Task>(id, done)),
+        TaskScheduler.Default
     );
 }
 
@@ -96,12 +120,20 @@ void ProcessRequest(JsonObject request, string? requestId)
 
 void WriteResponse(JsonObject response, string? requestId)
 {
-    if (requestId != null)
+    string json;
+    try
     {
-        response["requestId"] = requestId;
+        json = Serialize(response, requestId);
+        if (json.Length > MaxResponseLength)
+        {
+            json = Serialize(Failure(ResultTooLarge()), requestId);
+        }
     }
-    // The default encoder escapes every non-ASCII character, so each response stays on one ASCII line.
-    var json = response.ToJsonString();
+    catch (Exception ex)
+    {
+        // Always answered: the caller would otherwise wait for this response forever
+        json = Serialize(Failure(ex), requestId);
+    }
     lock (stdoutLock)
     {
         stdout.WriteLine(json);
@@ -109,13 +141,32 @@ void WriteResponse(JsonObject response, string? requestId)
     }
 }
 
-// OLE DB and timeout errors carry a meaningful message on their own (the provider's error text);
-// anything else is prefixed with its type, which usually tells more than its message alone.
+// The default encoder escapes every non-ASCII character, so each response stays on one ASCII line.
+static string Serialize(JsonObject response, string? requestId)
+{
+    if (requestId != null)
+    {
+        response["requestId"] = requestId;
+    }
+    return response.ToJsonString();
+}
+
+// OLE DB errors and the helper's own carry a meaningful message on their own (the provider's error
+// text); anything else is prefixed with its type, which usually tells more than its message alone.
+// `abandoned` tells the caller that a call is still running in this process, which it can only end
+// by stopping it.
 JsonObject Failure(Exception ex)
 {
-    var message = ex is OleDbException or TimeoutException ? ex.Message : $"{ex.GetType().Name}: {ex.Message}";
-    return new JsonObject { ["error"] = message };
+    var message = ex is OleDbException or HelperException ? ex.Message : $"{ex.GetType().Name}: {ex.Message}";
+    var response = new JsonObject { ["error"] = message };
+    if (ex is HelperException { Abandoned: true })
+    {
+        response["abandoned"] = true;
+    }
+    return response;
 }
+
+static HelperException ResultTooLarge() => new($"The result is larger than {MaxResponseLength / 1_000_000} MB: query less data at once");
 
 // Idempotent: an open connection is kept as is. A connection that is no longer open (a network
 // failure closed it) is dropped and opened again from the new connection string. A connection that
@@ -158,7 +209,7 @@ OleDbConnection OpenConnection(string connectionString, int timeoutMs)
         if (timeoutMs > 0 && !open.Wait(timeoutMs))
         {
             open.ContinueWith(_ => connection.Dispose(), TaskScheduler.Default);
-            throw new TimeoutException($"Connection timed out after {timeoutMs} ms");
+            throw new HelperException($"Connection timed out after {timeoutMs} ms", abandoned: true);
         }
         open.Wait();
         return connection;
@@ -269,7 +320,7 @@ JsonObject HandleSchema(string id, JsonObject request)
         {
             connections.TryRemove(new KeyValuePair<string, OleDbConnection>(id, connection));
             read.ContinueWith(_ => connection.Dispose(), TaskScheduler.Default);
-            throw new TimeoutException($"Schema request timed out after {timeoutMs} ms");
+            throw new HelperException($"Schema request timed out after {timeoutMs} ms", abandoned: true);
         }
         table = read.Result ?? new DataTable();
     }
@@ -308,7 +359,11 @@ JsonObject HandleSchema(string id, JsonObject request)
 //
 // The timeout is enforced twice: OleDbCommand.CommandTimeout (in seconds, applied by the provider
 // when it supports it) and a cancellation of the command after `timeout` ms, also checked between
-// rows while reading a large result set.
+// rows while reading a large result set. Without timeout, CommandTimeout is 0 (no limit): its default
+// is 30 seconds.
+//
+// The reading stops as soon as the result is known to be too large to be sent, before it fills the
+// memory.
 JsonObject HandleQuery(string id, JsonObject request)
 {
     if (!connections.TryGetValue(id, out var connection))
@@ -320,9 +375,9 @@ JsonObject HandleQuery(string id, JsonObject request)
 
     using var command = new OleDbCommand(sql, connection);
     using var cancellation = new CancellationTokenSource();
+    command.CommandTimeout = (int)Math.Ceiling(timeoutMs / 1000.0);
     if (timeoutMs > 0)
     {
-        command.CommandTimeout = (int)Math.Ceiling(timeoutMs / 1000.0);
         cancellation.CancelAfter(timeoutMs);
     }
     using var registration = cancellation.Token.Register(() =>
@@ -354,23 +409,33 @@ JsonObject HandleQuery(string id, JsonObject request)
         }
 
         var rows = new JsonArray();
+        long length = 0;
         while (reader.Read())
         {
             cancellation.Token.ThrowIfCancellationRequested();
             var row = new JsonArray();
             for (var ordinal = 0; ordinal < reader.FieldCount; ordinal++)
             {
-                row.Add(ReadValue(reader, ordinal));
+                var value = ReadValue(reader, ordinal);
+                length += MinimumLength(value);
+                row.Add(value);
             }
             rows.Add(row);
+            if (length > MaxResponseLength)
+            {
+                throw ResultTooLarge();
+            }
         }
         return new JsonObject { ["columns"] = columns, ["rows"] = rows };
     }
     catch (Exception) when (cancellation.IsCancellationRequested)
     {
-        throw new TimeoutException($"Query timed out after {timeoutMs} ms");
+        throw new HelperException($"Query timed out after {timeoutMs} ms");
     }
 }
+
+// The least a value takes in a response: its text and its quotes, or one digit, and a separator
+static int MinimumLength(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text.Length + 3 : 2;
 
 // A value the provider cannot convert to a .NET type is returned as null rather than failing the
 // whole query, as the OIBus Agent did.
@@ -458,4 +523,10 @@ static JsonNode? ToJson(object? value)
         byte[] bytes => JsonValue.Create(Convert.ToBase64String(bytes)),
         _ => JsonValue.Create(Convert.ToString(value, invariant))
     };
+}
+
+// An error of the helper itself. Abandoned: it gave up on a call to the provider, which is still running.
+sealed class HelperException(string message, bool abandoned = false) : Exception(message)
+{
+    public bool Abandoned { get; } = abandoned;
 }
