@@ -283,15 +283,12 @@ On GitHub, in the settings of the repository:
 On npmjs.com, in the settings of the package:
 
 - **Trusted publisher**: GitHub Actions, repository `OptimistikSAS/oibus-oledb`, workflow `publish.yml`,
-  environment `npm`, allowed to stage a version but not to publish it directly. It cannot be edited, only
-  replaced, and a new one expires when it has not published within 2 days: replace it right before a release.
-- **Publishing access**: two-factor authentication required and tokens disallowed.
+  environment `npm`, allowed to stage a version but not to publish it directly. The environment and the
+  allowed actions can be edited. Another repository or workflow file needs a new publisher, which expires when
+  it has not published within 2 days: create it right before a release.
+- **Publishing access**: two-factor authentication required, and tokens that bypass it disallowed.
 
-```bash
-npm trust list @oibus/oledb
-npm trust revoke --id <id> @oibus/oledb
-npm trust github @oibus/oledb --file publish.yml --repo OptimistikSAS/oibus-oledb --env npm --allow-stage-publish
-```
+In the settings of the `oibus` organization, two-factor authentication is enforced for its members.
 
 ### How the workflow is built
 
