@@ -130,7 +130,8 @@ jobs:
           fi
 
   # Creates the tag and the GitHub release of the version, only once npm serves the very package built above: a version
-  # rejected on npm gets neither. When the approval on npm takes longer than this job waits, re-run it afterwards.
+  # rejected on npm, or blocked by its malware scan, gets neither. When this takes longer than this job waits, re-run it
+  # afterwards.
   github-release:
     needs: [build, publish]
     runs-on: ubuntu-latest
@@ -149,23 +150,25 @@ jobs:
         with:
           name: package
 
-      - name: Wait for the approval of the version on npm
+      # npm lists a version as soon as it is approved, but only serves its file, and lets it be installed, once it has
+      # scanned it: about 5 minutes, sometimes more than 15
+      - name: Wait for the approval of the version on npm, and for its scan
         shell: bash
         run: |
-          expected="sha512-$(openssl dgst -sha512 -binary ./*.tgz | base64 | tr -d '\n')"
           echo "::notice::Approve version $VERSION in the Staged Packages tab of npmjs.com"
+          published="$RUNNER_TEMP/published.tgz"
           for ((attempt = 1; attempt <= 120; attempt++)); do
-            published=$(curl -fsS --max-time 20 "https://registry.npmjs.org/@oibus/oledb/$VERSION" 2> /dev/null | jq -r '.dist.integrity // empty') || published=''
-            if [[ "$published" == "$expected" ]]; then
-              echo "Version $VERSION is on npm"
-              exit 0
-            elif [[ -n "$published" ]]; then
-              echo "::error::The package of version $VERSION on npm ($published) is not the one built by this workflow ($expected)"
+            if curl -fsS --max-time 120 -o "$published" "https://registry.npmjs.org/@oibus/oledb/-/oledb-$VERSION.tgz" 2> /dev/null; then
+              if cmp ./*.tgz "$published"; then
+                echo "Version $VERSION can be installed from npm"
+                exit 0
+              fi
+              echo "::error::The package of version $VERSION on npm is not the one built by this workflow"
               exit 1
             fi
             sleep 30
           done
-          echo "::error::Version $VERSION is not on npm after one hour: approve it there, then re-run this job"
+          echo "::error::Version $VERSION cannot be installed from npm after one hour: check that it is approved there and not blocked by its scan, then re-run this job"
           exit 1
 
       # The package is attached before the release is published, as immutable releases need
