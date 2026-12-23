@@ -22,6 +22,10 @@ const long MaxSafeInteger = 9_007_199_254_740_991; // Number.MAX_SAFE_INTEGER on
 // The longest response sent, in characters: a JavaScript string cannot hold much more (about 512 million), and the caller
 // needs several times that memory to parse it
 const int MaxResponseLength = 256_000_000;
+// Added to the length of a result for each of its values and rows: short values take far more memory than their text, here and
+// in the caller
+const int ValueCost = 8;
+const int RowCost = 32;
 // How long the commands still running may take to end once stdin is closed
 const int DrainTimeoutMs = 30_000;
 
@@ -362,8 +366,8 @@ JsonObject HandleSchema(string id, JsonObject request)
 // rows while reading a large result set. Without timeout, CommandTimeout is 0 (no limit): its default
 // is 30 seconds.
 //
-// The reading stops as soon as the result is known to be too large to be sent, before it fills the
-// memory.
+// The reading stops as soon as the result is too large, before it fills the memory: each value and
+// each row counts for a fixed cost on top of its text (see ValueCost).
 JsonObject HandleQuery(string id, JsonObject request)
 {
     if (!connections.TryGetValue(id, out var connection))
@@ -417,15 +421,18 @@ JsonObject HandleQuery(string id, JsonObject request)
             for (var ordinal = 0; ordinal < reader.FieldCount; ordinal++)
             {
                 var value = ReadValue(reader, ordinal);
-                length += MinimumLength(value);
+                length += (value?.ToJsonString().Length ?? 4) + ValueCost;
                 row.Add(value);
             }
             rows.Add(row);
+            length += RowCost;
             if (length > MaxResponseLength)
             {
                 throw ResultTooLarge();
             }
         }
+        // Once the command is cancelled, Read() returns false rather than throwing: the rows read so far are not the whole result
+        cancellation.Token.ThrowIfCancellationRequested();
         return new JsonObject { ["columns"] = columns, ["rows"] = rows };
     }
     catch (Exception) when (cancellation.IsCancellationRequested)
@@ -434,18 +441,17 @@ JsonObject HandleQuery(string id, JsonObject request)
     }
 }
 
-// The least a value takes in a response: its text and its quotes, or one digit, and a separator
-static int MinimumLength(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text.Length + 3 : 2;
-
 // A value the provider cannot convert to a .NET type is returned as null rather than failing the
-// whole query, as the OIBus Agent did.
+// whole query, as the OIBus Agent did. System.Data.OleDb reports an overflow or a sign mismatch with an
+// InvalidOperationException, and a date out of the range of DateTime with an ArgumentException.
 JsonNode? ReadValue(OleDbDataReader reader, int ordinal)
 {
     try
     {
         return reader.IsDBNull(ordinal) ? null : ToJson(reader.GetValue(ordinal));
     }
-    catch (Exception ex) when (ex is InvalidCastException or OverflowException or FormatException or NotSupportedException)
+    catch (Exception ex) when (ex is InvalidCastException or OverflowException or FormatException or NotSupportedException
+        or InvalidOperationException or ArgumentException)
     {
         return null;
     }
@@ -488,8 +494,10 @@ static string ColumnType(Type type)
 }
 
 // JSON representation of a column value:
-// - numbers as JSON numbers, except 64-bit integers beyond JavaScript's safe range and non-finite
-//   floating-point values, sent as strings so that no digit is silently lost;
+// - numbers as JSON numbers, except 64-bit integers and decimals beyond JavaScript's safe range and
+//   non-finite floating-point values, sent as strings so that no digit of an identifier is silently
+//   lost. JavaScript rounds the last decimal places of the other decimals: sending those as strings
+//   would mix both types in a column of averages;
 // - DateTime as an ISO 8601 string with milliseconds, without offset (OLE DB timestamps carry no
 //   time zone: interpreting them is the caller's job), DateTimeOffset with its offset;
 // - binary data in base64, anything else as its invariant-culture string.
@@ -508,7 +516,7 @@ static JsonNode? ToJson(object? value)
         ulong number => number <= MaxSafeInteger ? JsonValue.Create(number) : JsonValue.Create(number.ToString(invariant)),
         float number => float.IsFinite(number) ? JsonValue.Create(number) : JsonValue.Create(number.ToString(invariant)),
         double number => double.IsFinite(number) ? JsonValue.Create(number) : JsonValue.Create(number.ToString(invariant)),
-        decimal number => JsonValue.Create(number),
+        decimal number => Math.Abs(number) <= MaxSafeInteger ? JsonValue.Create(number) : JsonValue.Create(number.ToString(invariant)),
         DateTime dateTime => JsonValue.Create(dateTime.ToString(
             dateTime.Kind switch
             {

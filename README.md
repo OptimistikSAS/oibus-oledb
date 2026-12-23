@@ -53,12 +53,14 @@ await connection.disconnect();
 provider's own type name) and its `records`, one object per row keyed by column name (when several
 columns share a name, the last one wins; unnamed columns, like `COUNT(*)` with some providers, are
 named `Column<position>`). A statement returning no result set gives no column and no record. A result
-larger than 256 MB is refused with an error: query less data at once.
+larger than 256 MB is refused with an error: query less data at once. This size is the one of its JSON
+text, plus 8 bytes per value and 32 bytes per row, since many short values take far more memory than
+their text.
 
 | Column type      | JSON value                                                                                            |
 | ---------------- | ----------------------------------------------------------------------------------------------------- |
 | `string`         | string                                                                                                |
-| `number`         | number; a 64-bit integer beyond `Number.MAX_SAFE_INTEGER` or a non-finite float is given as a string |
+| `number`         | number, rounded to about 16 digits for a decimal; a 64-bit integer or a decimal beyond `Number.MAX_SAFE_INTEGER` or a non-finite float is given as a string |
 | `boolean`        | boolean                                                                                               |
 | `datetime`       | ISO 8601 string with milliseconds and **no offset** (`2026-01-01T10:00:00.000`)                       |
 | `datetimeoffset` | ISO 8601 string with its offset (`2026-01-01T10:00:00.000+01:00`)                                     |

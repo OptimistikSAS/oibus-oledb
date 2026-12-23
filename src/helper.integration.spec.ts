@@ -51,6 +51,7 @@ describe('OIBusOleDbWindows helper', { skip }, () => {
                 CAST(12.34 AS decimal(10, 2)) AS d,
                 CAST(42 AS int) AS i,
                 CAST(9007199254740993 AS bigint) AS big,
+                CAST(9007199254740993 AS numeric(20, 0)) AS bignum,
                 CAST(1 AS bit) AS b,
                 N'é€ 中文' AS s,
                 CAST(NULL AS int) AS n,
@@ -66,11 +67,12 @@ describe('OIBusOleDbWindows helper', { skip }, () => {
           ['d', 'number'],
           ['i', 'number'],
           ['big', 'number'],
+          ['bignum', 'number'],
           ['b', 'boolean'],
           ['s', 'string'],
           ['n', 'number'],
           ['bin', 'binary'],
-          ['Column10', 'number']
+          ['Column11', 'number']
         ]
       );
       assert.deepStrictEqual(result.records, [
@@ -80,11 +82,12 @@ describe('OIBusOleDbWindows helper', { skip }, () => {
           d: 12.34,
           i: 42,
           big: '9007199254740993',
+          bignum: '9007199254740993',
           b: true,
           s: 'é€ 中文',
           n: null,
           bin: 'AQI=',
-          Column10: 2
+          Column11: 2
         }
       ]);
     } finally {
@@ -116,6 +119,21 @@ describe('OIBusOleDbWindows helper', { skip }, () => {
       const start = Date.now();
       await assert.rejects(connection.query("WAITFOR DELAY '00:00:10'", { timeout: 1000 }), { message: 'Query timed out after 1000 ms' });
       assert.ok(Date.now() - start < 8000, 'the query was cancelled');
+    } finally {
+      await connection.disconnect();
+    }
+  });
+
+  it('rejects, rather than returning a part of the rows, when the timeout expires while they are read', async () => {
+    const connection = await OleDbConnection.connect(connectionString!, { connectionTimeout: CONNECTION_TIMEOUT });
+    try {
+      // Billions of rows: never read within the timeout
+      await assert.rejects(
+        connection.query('SELECT a.name, b.object_id, c.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c', {
+          timeout: 1000
+        }),
+        { message: 'Query timed out after 1000 ms' }
+      );
     } finally {
       await connection.disconnect();
     }
