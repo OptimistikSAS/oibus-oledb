@@ -240,28 +240,36 @@ at the built exe (see [Protocol](#protocol)).
 
 ## Release
 
-Releases are cut by pushing a `v*` tag (e.g. `v0.1.0`) — see `.github/workflows/publish.yml`. That
-workflow has two jobs, so that nothing installed from npm ever runs with the right to publish:
+Releases are published from GitHub, by `.github/workflows/publish.yml`:
+
+1. Bump `version` in `package.json` and `package-lock.json` (`npm version <version> --no-git-tag-version`) in
+   a pull request, and merge it. A pre-release version (e.g. `1.5.0-beta.0`) goes to the `next` dist-tag.
+2. In **Actions > Publish**, click **Run workflow** on `main`. The workflow stops at once when the version is
+   already on npm or already has a tag.
+3. When the package is built and tested, a reviewer of the `npm` environment approves the `publish` job, which
+   stages the version on npm.
+4. A maintainer approves the staged version with two-factor authentication, in the Staged Packages tab of
+   npmjs.com. The version cannot be installed before that.
+5. The workflow then creates the `v*` tag and the GitHub release, with the package and the list of the merged
+   pull requests. It waits for one hour: after a later approval, re-run its `github-release` job within 7 days.
+
+Do not create the tag by hand: it does not start anything, and the workflow refuses a version that has one.
+
+The workflow has three jobs, so that nothing installed from npm ever runs with the right to publish:
 
 - `build`, on a Windows runner, with read access only:
   1. `npm run build:runtimes` — runs `build:win-x64` (a plain `dotnet publish -r win-x64
      --self-contained -p:PublishSingleFile=true -o runtimes/win-x64`), so the same command can be run
      locally to reproduce exactly what CI ships.
   2. `npm run build` (the TypeScript side), then the unit and integration tests.
-  3. `npm pack`: the tarball is handed over to the next job.
+  3. `npm pack`: the tarball is handed over to the next jobs.
 - `publish`, which holds the OIDC token of npm Trusted Publishing: it installs nothing, and only runs
   `npm stage publish` on this tarball (scoped public package — `publishConfig.access` in `package.json`
   is already set to `"public"`). Trusted Publishing is configured for this package and for this workflow
   file name on npmjs.com.
-
-A release needs two approvals:
-
-1. On GitHub, a reviewer of the `npm` environment approves the `publish` job.
-2. On npm, a maintainer approves the staged version with two-factor authentication, in the Staged Packages
-   tab of npmjs.com or with `npm stage list @oibus/oledb` then `npm stage approve <stage-id>`. The version
-   cannot be installed before that.
+- `github-release`, with the right to write to the repository: it checks that npm serves this very tarball,
+  then creates the tag and the release.
 
 The actions are pinned to a commit: a tag can be moved.
 
-Bump `version` in `package.json` before tagging — npm will reject a publish that reuses an existing
-version. `dist/` and `runtimes/` are gitignored (built fresh by CI at publish time, never committed).
+`dist/` and `runtimes/` are gitignored (built fresh by CI at publish time, never committed).
